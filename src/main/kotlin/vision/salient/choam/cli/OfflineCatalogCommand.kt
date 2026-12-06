@@ -13,6 +13,7 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
+import java.sql.Connection
 import java.sql.DriverManager
 import java.time.Instant
 import java.util.UUID
@@ -39,10 +40,24 @@ private data class SharedCatalog(
 private data class SnapshotEnvelope(val format: Int, val digest: String, val payload: String)
 
 @Serializable
+private data class CatalogDelta(
+    val origin: String,
+    val root: String,
+    val baseRevision: Long,
+    val baseDigest: String,
+    val revision: Long,
+    val snapshotDigest: String,
+    val observedAt: String,
+    val withdrawn: Boolean,
+    val removed: List<String>,
+    val changed: List<SharedLocation>,
+)
+
+@Serializable
 private data class SharedEnrollment(val format: Int, val originId: String, val rootId: String)
 
 class OfflineCatalogCommand : CliktCommand(name = "offline-catalog") {
-    init { subcommands(PublishCatalog(), PullCatalog()) }
+    init { subcommands(PublishCatalog(), PullCatalog(), OfflineMaintenanceCommand()) }
     override fun run() = Unit
 }
 
@@ -75,6 +90,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     require(withdraw) { "Withdrawn roots must be enrolled under a new root ID" }
                     val (_, digest) = decodeSnapshot(readBounded(path))
                     activateSnapshot(Path.of(index), previous, digest)
+                    writePublication(directory.resolve("${previous.root}.head"), "${previous.revision} $digest")
                     return
                 }
                 val revision = if (withdraw) Math.addExact(maxOf(local.revision, previous?.revision ?: 0L), 1L)
@@ -91,18 +107,27 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 if (previous != null && previous.revision >= revision) {
                     require(previous == snapshot) { "Publication would overwrite a current revision" }
                     activateSnapshot(Path.of(index), snapshot, digest(payload))
+                    writePublication(directory.resolve("${snapshot.root}.head"), "$revision ${digest(payload)}")
                     return
                 }
-                val envelope = Json.encodeToString(SnapshotEnvelope.serializer(), SnapshotEnvelope(1, digest(payload), payload))
-                require(envelope.toByteArray().size <= MAX_SNAPSHOT_BYTES)
-                val staged = Files.createTempFile(directory, "snapshot-", ".tmp")
-                try {
-                    Files.writeString(staged, envelope)
-                    Files.move(staged, path, REPLACE_EXISTING, ATOMIC_MOVE)
-                } finally {
-                    Files.deleteIfExists(staged)
+                val envelope = encodeEnvelope(1, payload)
+                val delta = previous?.let { createDelta(it, snapshot, digest(payload)) }
+                if (delta != null) {
+                    val encoded = encodeEnvelope(2, Json.encodeToString(CatalogDelta.serializer(), delta))
+                    if (encoded.toByteArray().size < envelope.toByteArray().size) {
+                        writePublication(directory.resolve("${snapshot.root}.${delta.baseRevision}.delta"), encoded)
+                    }
                 }
-                activateSnapshot(Path.of(index), snapshot, digest(payload))
+                writePublication(path, envelope)
+                writePublication(directory.resolve("${snapshot.root}.head"), "$revision ${digest(payload)}")
+                pruneDeltas(directory, snapshot.root, revision)
+                val localIndex = Path.of(index)
+                if (delta != null && readCursor(localIndex, snapshot.origin, snapshot.root)?.revision == delta.baseRevision) {
+                    val changed = activateDelta(localIndex, delta)
+                    echo("Changed $changed local locations")
+                } else {
+                    activateSnapshot(localIndex, snapshot, digest(payload))
+                }
                 echo("Published revision $revision")
             }
         }
@@ -120,12 +145,29 @@ private class PullCatalog : CliktCommand(name = "pull") {
         require(peer.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.@-]*"))) { "Invalid SSH destination" }
         checkUuid(expectedOrigin)
         checkUuid(expectedRoot)
+        val localIndex = Path.of(index)
+        val current = readCursor(localIndex, expectedOrigin, expectedRoot)
+        val base = "\"\$HOME/.sietch/shared/$expectedRoot"
+        val remote = if (current == null) {
+            "nice -n 19 /bin/cat ${base}.json\""
+        } else {
+            val localRevision = current.revision
+            val next = Math.addExact(localRevision, 1L)
+            require(current.digest.matches(sha256Pattern))
+            "head=''; if test -r ${base}.head\"; then head=\$(nice -n 19 /bin/cat ${base}.head\"); fi; " +
+                "case \"\$head\" in " +
+                "'$localRevision ${current.digest}') printf 'unchanged';; " +
+                "'$next '*) if test -r ${base}.$localRevision.delta\"; " +
+                "then nice -n 19 /bin/cat ${base}.$localRevision.delta\"; " +
+                "else nice -n 19 /bin/cat ${base}.json\"; fi;; " +
+                "*) nice -n 19 /bin/cat ${base}.json\";; esac"
+        }
         val command = mutableListOf("/usr/bin/ssh")
         sshConfig?.let { command.addAll(listOf("-F", Path.of(it).toAbsolutePath().toString())) }
         command.addAll(listOf(
             "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
             "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", peer,
-            "nice -n 19 /bin/cat \"\$HOME/.sietch/shared/$expectedRoot.json\"",
+            remote,
         ))
         val process = ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start()
         val timer = java.util.Timer(true)
@@ -141,10 +183,23 @@ private class PullCatalog : CliktCommand(name = "pull") {
             timer.cancel()
             if (process.isAlive) process.destroyForcibly()
         }
-        val (snapshot, digest) = decodeSnapshot(bytes.decodeToString(throwOnInvalidSequence = true))
+        val response = bytes.decodeToString(throwOnInvalidSequence = true)
+        if (response == "unchanged" && current != null) {
+            echo("Local index unchanged at revision ${current.revision}, received ${bytes.size} bytes")
+            return
+        }
+        val envelope = decodeEnvelope(response)
+        if (envelope.format == 2) {
+            val delta = Json.decodeFromString<CatalogDelta>(envelope.payload)
+            require(delta.origin == expectedOrigin && delta.root == expectedRoot) { "Delta outside enrolled scope" }
+            val rowsChanged = activateDelta(localIndex, delta)
+            echo("Local index at revision ${delta.revision}, received ${bytes.size} bytes, changed $rowsChanged locations")
+            return
+        }
+        val (snapshot, digest) = decodeSnapshot(response)
         require(snapshot.origin == expectedOrigin && snapshot.root == expectedRoot) { "Snapshot outside enrolled scope" }
-        activateSnapshot(Path.of(index), snapshot, digest)
-        echo("Local index at revision ${snapshot.revision}")
+        activateSnapshot(localIndex, snapshot, digest)
+        echo("Local index at revision ${snapshot.revision}, received ${bytes.size} bytes (snapshot)")
     }
 }
 
@@ -161,12 +216,53 @@ private fun checkUuid(value: String) {
 private fun digest(payload: String): String = MessageDigest.getInstance("SHA-256")
     .digest(payload.toByteArray()).joinToString("") { "%02x".format(it) }
 
-private fun decodeSnapshot(input: String): Pair<SharedCatalog, String> {
+private fun encodeEnvelope(format: Int, payload: String): String =
+    Json.encodeToString(SnapshotEnvelope.serializer(), SnapshotEnvelope(format, digest(payload), payload))
+
+private fun decodeEnvelope(input: String): SnapshotEnvelope {
     val envelope = Json.decodeFromString<SnapshotEnvelope>(input)
-    require(envelope.format == 1 && envelope.digest == digest(envelope.payload)) { "Invalid snapshot envelope" }
+    require(envelope.digest == digest(envelope.payload)) { "Invalid catalog envelope" }
+    return envelope
+}
+
+private fun decodeSnapshot(input: String): Pair<SharedCatalog, String> {
+    val envelope = decodeEnvelope(input)
+    require(envelope.format == 1) { "Unsupported catalog snapshot format" }
     val snapshot = Json.decodeFromString<SharedCatalog>(envelope.payload)
     validate(snapshot)
     return snapshot to envelope.digest
+}
+
+private fun writePublication(target: Path, contents: String) {
+    require(contents.toByteArray().size <= MAX_SNAPSHOT_BYTES)
+    val staged = Files.createTempFile(target.parent, "catalog-", ".tmp")
+    try {
+        Files.writeString(staged, contents)
+        Files.move(staged, target, REPLACE_EXISTING, ATOMIC_MOVE)
+    } finally {
+        Files.deleteIfExists(staged)
+    }
+}
+
+private fun pruneDeltas(directory: Path, root: String, revision: Long) {
+    Files.newDirectoryStream(directory, "$root.*.delta").use { paths ->
+        for (path in paths) {
+            val base = path.fileName.toString().removePrefix("$root.").removeSuffix(".delta").toLongOrNull()
+            if (base != null && base < revision - 14) Files.deleteIfExists(path)
+        }
+    }
+}
+
+private fun createDelta(previous: SharedCatalog, next: SharedCatalog, snapshotDigest: String): CatalogDelta {
+    val before = previous.locations.associateBy(SharedLocation::path)
+    val after = next.locations.associateBy(SharedLocation::path)
+    return CatalogDelta(
+        next.origin, next.root, previous.revision,
+        digest(Json.encodeToString(SharedCatalog.serializer(), previous)),
+        next.revision, snapshotDigest, next.observedAt, next.withdrawn,
+        before.keys.filter { it !in after }.sorted(),
+        next.locations.filter { before[it.path] != it },
+    )
 }
 
 private fun validate(catalog: SharedCatalog) {
@@ -176,12 +272,115 @@ private fun validate(catalog: SharedCatalog) {
     Instant.parse(catalog.observedAt)
     val paths = mutableSetOf<String>()
     for (file in catalog.locations) {
-        val components = file.path.split('/')
-        require(components.all { it.isNotEmpty() && it != "." && it != ".." && it != ".sietchignore" }
-            && '\u0000' !in file.path && paths.add(file.path))
+        require(isShareablePath(file.path) && paths.add(file.path))
         require(file.size >= 0 && file.sha256.matches(sha256Pattern))
         Instant.parse(file.verifiedAt)
     }
+}
+
+private fun isShareablePath(path: String): Boolean = '\u0000' !in path &&
+    path.split('/').all { it.isNotEmpty() && it != "." && it != ".." && it != ".sietchignore" }
+
+private data class CatalogCursor(val revision: Long, val digest: String, val withdrawn: Boolean)
+
+private fun cursor(db: Connection, origin: String, root: String): CatalogCursor? =
+    db.prepareStatement("SELECT revision, digest, withdrawn FROM offline_roots WHERE origin=? AND root=?").use {
+        it.setString(1, origin)
+        it.setString(2, root)
+        it.executeQuery().use { rows ->
+            if (rows.next()) CatalogCursor(rows.getLong(1), rows.getString(2), rows.getInt(3) != 0) else null
+        }
+    }
+
+private fun readCursor(path: Path, origin: String, root: String): CatalogCursor? {
+    if (Files.notExists(path)) return null
+    return DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath().toUri()}?mode=ro").use { db ->
+        val exists = db.createStatement().use {
+            it.executeQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='offline_roots'").use { rows -> rows.next() }
+        }
+        if (exists) cursor(db, origin, root) else null
+    }
+}
+
+private fun activateDelta(path: Path, delta: CatalogDelta): Int {
+    validate(SharedCatalog(delta.origin, delta.root, delta.revision, delta.observedAt, delta.withdrawn, delta.changed))
+    require(delta.baseRevision > 0 && delta.revision > delta.baseRevision &&
+        delta.baseDigest.matches(sha256Pattern) && delta.snapshotDigest.matches(sha256Pattern))
+    val removals = delta.removed.toSet()
+    require(removals.size == delta.removed.size && removals.all(::isShareablePath) &&
+        delta.changed.none { it.path in removals })
+
+    return DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
+        db.createStatement().use {
+            it.execute("PRAGMA busy_timeout=3000")
+            it.execute("BEGIN IMMEDIATE")
+        }
+        try {
+            val current = cursor(db, delta.origin, delta.root) ?: error("Missing base revision")
+            val duplicate = current.revision == delta.revision && current.digest == delta.snapshotDigest
+            val changed = if (duplicate) 0 else {
+                require(!current.withdrawn && current.revision == delta.baseRevision && current.digest == delta.baseDigest) {
+                    "Delta base revision or digest does not match"
+                }
+                applyLocationChanges(db, delta)
+            }
+            db.createStatement().use { it.execute("COMMIT") }
+            changed
+        } catch (failure: Exception) {
+            runCatching { db.createStatement().use { it.execute("ROLLBACK") } }
+                .exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+    }
+}
+
+private fun applyLocationChanges(db: Connection, delta: CatalogDelta): Int {
+    var changed = 0
+    db.prepareStatement("DELETE FROM offline_locations WHERE origin=? AND root=? AND path=?").use {
+        for (path in delta.removed) {
+            it.setString(1, delta.origin)
+            it.setString(2, delta.root)
+            it.setString(3, path)
+            check(it.executeUpdate() == 1) { "Delta removes a missing location" }
+            changed++
+        }
+    }
+    db.prepareStatement("""
+        INSERT INTO offline_locations VALUES (?,?,?,?,?,?)
+        ON CONFLICT(origin, root, path) DO UPDATE SET
+        sha256=excluded.sha256, size=excluded.size, verified_at=excluded.verified_at
+    """.trimIndent()).use {
+        for (file in delta.changed) {
+            it.setString(1, delta.origin)
+            it.setString(2, delta.root)
+            it.setString(3, file.path)
+            it.setString(4, file.sha256)
+            it.setLong(5, file.size)
+            it.setString(6, file.verifiedAt)
+            changed += it.executeUpdate()
+        }
+    }
+    if (delta.withdrawn) {
+        db.prepareStatement("SELECT 1 FROM offline_locations WHERE origin=? AND root=? LIMIT 1").use {
+            it.setString(1, delta.origin)
+            it.setString(2, delta.root)
+            it.executeQuery().use { rows -> require(!rows.next()) { "Withdrawal left a location indexed" } }
+        }
+    }
+    db.prepareStatement("""
+        UPDATE offline_roots SET revision=?, observed_at=?, exchanged_at=?, digest=?, withdrawn=?
+        WHERE origin=? AND root=?
+    """.trimIndent()).use {
+        it.setLong(1, delta.revision)
+        it.setString(2, delta.observedAt)
+        it.setString(3, Instant.now().toString())
+        it.setString(4, delta.snapshotDigest)
+        it.setInt(5, if (delta.withdrawn) 1 else 0)
+        it.setString(6, delta.origin)
+        it.setString(7, delta.root)
+        check(it.executeUpdate() == 1)
+    }
+    return changed
 }
 
 private fun activateSnapshot(path: Path, snapshot: SharedCatalog, digest: String) {

@@ -47,3 +47,36 @@ choam catalog-purge                   # Remove macOS junk from registry
 choam history                         # View sync history
 choam config                          # Show/validate config
 ```
+
+### Offline catalog maintenance
+
+`choam offline-catalog maintain /absolute/path/to/maintenance.json` runs the
+same bounded operation for manual and scheduled refreshes. Store this
+configuration privately alongside the local catalog index.
+
+```json
+{
+  "format": 1,
+  "sietchExecutable": "/absolute/path/to/sietch-cli",
+  "indexPath": "/absolute/path/to/search.sqlite",
+  "sshConfigPath": "/absolute/path/to/peer-ssh.conf",
+  "enrollmentPaths": ["/absolute/path/to/enrollment.json"],
+  "peers": [
+    {
+      "host": "storage-peer",
+      "origin": "11111111-1111-4111-8111-111111111111",
+      "root": "22222222-2222-4222-8222-222222222222"
+    }
+  ],
+  "scanSeconds": 60,
+  "maxEntries": 10000,
+  "maxHashBytes": 1610612736,
+  "totalSeconds": 110
+}
+```
+
+The SSH alias must have a trusted host key. The sender offers a compact delta
+from the preceding revision when smaller than the snapshot. A receiver that
+misses a revision recovers from the latest scoped snapshot. The local SQLite
+transaction applies each delta and its cursor together. Scan and exchange
+failures preserve the last committed observations.
