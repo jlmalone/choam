@@ -6,6 +6,8 @@ import vision.salient.choam.cli.CatalogAllCommand
 import vision.salient.choam.cli.CatalogMergeCommand
 import vision.salient.choam.cli.CatalogPurgeCommand
 import vision.salient.choam.cli.CatalogSyncCommand
+import vision.salient.choam.cli.OfflineCatalogCommand
+
 import vision.salient.choam.cli.CatalogUpdateCommand
 import vision.salient.choam.cli.ConfigCommand
 import vision.salient.choam.cli.DbSyncCommand
@@ -69,6 +71,8 @@ fun main(args: Array<String>) =
             CatalogMergeCommand(),
             CatalogPurgeCommand(),
             CatalogSyncCommand(),
+            OfflineCatalogCommand(),
+
             CatalogUpdateCommand(),
             RebuildIndexCommand(),
             GlobalSearchCommand(),
