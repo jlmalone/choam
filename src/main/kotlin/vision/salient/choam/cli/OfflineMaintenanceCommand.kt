@@ -259,11 +259,15 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             "--max-entries", config.maxEntries.toString(), "--max-hash-bytes", config.maxHashBytes.toString(),
             enrollment,
         )
-        return stage("scan ${position + 1}", scan, scanSeconds + SCAN_EXIT_ALLOWANCE_SECONDS, scanDeadline)
+        return stage("scan ${position + 1}", scan, scanSeconds + SCAN_EXIT_ALLOWANCE_SECONDS, scanDeadline,
+            onStoppedTimeout = { scanFinished(CATALOG_DEFERRED_STATUS) })
             .also { it?.let(scanFinished) }
     }
 
-    private fun stage(label: String, command: List<String>, seconds: Long, deadline: Long): Int? {
+    private fun stage(
+        label: String, command: List<String>, seconds: Long, deadline: Long,
+        onStoppedTimeout: () -> Unit = {},
+    ): Int? {
         var status: Int? = null
         val elapsed = measureTimeMillis {
             val start = System.nanoTime()
@@ -278,7 +282,15 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                     if (!process.waitFor(remaining, TimeUnit.NANOSECONDS)) {
                         val stopped = stopStage(process, deadline)
                         val ownership = if (stopped) "Known local processes exited." else "Local process exit could not be confirmed."
-                        throw CliktError("$label timed out. $ownership Remaining maintenance stages were deferred.")
+                        val timeout = CliktError("$label timed out. $ownership Remaining maintenance stages were deferred.")
+                        if (stopped) {
+                            try {
+                                onStoppedTimeout()
+                            } catch (failure: Exception) {
+                                timeout.addSuppressed(failure)
+                            }
+                        }
+                        throw timeout
                     }
                     status = process.exitValue()
                 } catch (failure: InterruptedException) {
