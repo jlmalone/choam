@@ -1,0 +1,147 @@
+package vision.salient.choam.cli
+
+import com.github.ajalt.clikt.core.CliktCommand
+import com.github.ajalt.clikt.core.CliktError
+import com.github.ajalt.clikt.parameters.arguments.argument
+import com.github.ajalt.clikt.parameters.options.default
+import com.github.ajalt.clikt.parameters.options.option
+import com.github.ajalt.clikt.parameters.types.int
+import com.github.ajalt.clikt.parameters.types.long
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import java.nio.file.Path
+import java.sql.Connection
+import java.sql.DriverManager
+import java.sql.SQLException
+import java.time.Instant
+import java.util.UUID
+
+/** Compare one explicitly mapped destination root with a page of local cleanup evidence. */
+internal class OfflineReconcileCommand : CliktCommand(
+    name = "reconcile", help = "Compare MOVE journal evidence with one published catalog root without changing either database."
+) {
+    private val index by argument(help = "Local offline catalog index")
+    private val origin by argument(help = "Catalog origin UUID")
+    private val root by argument(help = "Catalog root UUID")
+    private val machine by argument(help = "Exact CHOAM destination machine name for this root")
+    private val rootPath by argument(help = "Absolute path corresponding to the catalog root on the destination")
+    private val after by option("--after", help = "Continue after the last journal row read").long().default(0L)
+    private val limit by option("--limit", help = "Maximum journal rows per page (1–100)").int().default(50)
+
+    @Serializable
+    private data class Finding(
+        val attemptId: String, val path: String, val cleanupOutcome: String,
+        val catalogEvidence: String,
+    )
+
+    @Serializable
+    private data class Report(
+        val schema: Int = 1, val origin: String, val root: String,
+        val catalogRevision: Long?, val catalogObservedAt: String?,
+        val scanned: Int, val cursor: Long, val more: Boolean, val findings: List<Finding>,
+    )
+
+    private data class Row(
+        val number: Long, val id: String, val machine: String, val destination: String,
+        val sha256: String, val size: Long, val outcome: String?, val finishedAt: String?,
+    )
+
+    private data class CatalogRoot(val revision: Long, val observedAt: String, val withdrawn: Boolean)
+
+    override fun run() {
+        require(after >= 0 && limit in 1..100) { "Invalid journal page bounds" }
+        require(UUID.fromString(origin).toString() == origin && UUID.fromString(root).toString() == root) {
+            "Expected canonical origin and root UUIDs"
+        }
+        val scope = Path.of(rootPath)
+        require(scope.isAbsolute && scope.normalize() == scope) { "Expected an absolute normalized destination root" }
+        val journal = Path.of(System.getProperty("user.home"), ".choam", "transfer_queue.db")
+        try {
+            val rows = readRows(journal)
+            openReadOnly(Path.of(index)).use { db ->
+                db.autoCommit = false
+                val catalog = readRoot(db)
+                val findings = rows.take(limit).mapNotNull { row ->
+                    if (row.machine != machine) return@mapNotNull null
+                    val destination = runCatching { Path.of(row.destination) }.getOrNull()
+                    val position = destination?.takeIf { it.isAbsolute && it.normalize() == it && it.startsWith(scope) && it != scope }
+                        ?.let(scope::relativize) ?: return@mapNotNull null
+                    val relative = position.joinToString("/")
+                    Finding(row.id, relative, row.outcome ?: "PENDING", compare(db, catalog, row, relative))
+                }
+                echo(Json.encodeToString(Report.serializer(), Report(
+                    origin = origin, root = root,
+                    catalogRevision = catalog?.revision, catalogObservedAt = catalog?.observedAt,
+                    scanned = minOf(rows.size, limit), cursor = rows.take(limit).lastOrNull()?.number ?: after,
+                    more = rows.size > limit, findings = findings,
+                )))
+            }
+        } catch (error: SQLException) {
+            throw CliktError("Could not read the local MOVE journal or offline catalog index.")
+        }
+    }
+
+    private fun openReadOnly(path: Path): Connection {
+        val db = DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath().toUri()}?mode=ro")
+        try {
+            db.createStatement().use {
+                it.execute("PRAGMA query_only=ON")
+                it.execute("PRAGMA busy_timeout=1000")
+            }
+            return db
+        } catch (error: SQLException) {
+            db.close()
+            throw error
+        }
+    }
+
+    private fun readRows(path: Path): List<Row> = openReadOnly(path).use { db ->
+        db.prepareStatement("""
+            SELECT rowid, attempt_id, destination_machine, destination_path, source_sha256, source_size,
+                   outcome, finished_at
+            FROM move_cleanup_attempts WHERE rowid > ? ORDER BY rowid LIMIT ?
+        """.trimIndent()).use { statement ->
+            statement.setLong(1, after)
+            statement.setInt(2, limit + 1)
+            statement.executeQuery().use { rows ->
+                buildList {
+                    while (rows.next()) add(Row(
+                        rows.getLong(1), rows.getString(2), rows.getString(3), rows.getString(4),
+                        rows.getString(5), rows.getLong(6), rows.getString(7), rows.getString(8),
+                    ))
+                }
+            }
+        }
+    }
+
+    private fun readRoot(db: Connection): CatalogRoot? =
+        db.prepareStatement("SELECT revision, observed_at, withdrawn FROM offline_roots WHERE origin=? AND root=?").use {
+            it.setString(1, origin)
+            it.setString(2, root)
+            it.executeQuery().use { rows ->
+                if (rows.next()) CatalogRoot(rows.getLong(1), rows.getString(2), rows.getBoolean(3)) else null
+            }
+        }
+
+    private fun compare(db: Connection, catalog: CatalogRoot?, row: Row, relative: String): String {
+        if (catalog == null) return "CATALOG_ROOT_UNKNOWN"
+        if (catalog.withdrawn) return "CATALOG_ROOT_WITHDRAWN"
+        if (row.outcome !in setOf("REMOVAL_CONFIRMED", "ABSENCE_RECONCILED")) return "CLEANUP_UNCONFIRMED"
+        val finished = row.finishedAt?.let { runCatching { Instant.parse(it) }.getOrNull() }
+        val observed = runCatching { Instant.parse(catalog.observedAt) }.getOrNull()
+        if (finished == null || observed == null) return "OBSERVATION_ORDER_UNKNOWN"
+        if (observed < finished) return "CATALOG_PRECEDES_CLEANUP"
+        return db.prepareStatement("SELECT sha256, size FROM offline_locations WHERE origin=? AND root=? AND path=?").use {
+            it.setString(1, origin)
+            it.setString(2, root)
+            it.setString(3, relative)
+            it.executeQuery().use { rows ->
+                when {
+                    !rows.next() -> "MISSING_FROM_PUBLISHED_CATALOG"
+                    rows.getString(1) == row.sha256 && rows.getLong(2) == row.size -> "MATCHES_PUBLISHED_CATALOG"
+                    else -> "DIFFERS_FROM_PUBLISHED_CATALOG"
+                }
+            }
+        }
+    }
+}

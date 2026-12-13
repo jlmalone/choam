@@ -126,3 +126,12 @@ The cursor is stored beside the index under the maintenance lock. A local
 scan reserves time to publish within the cycle deadline. Set
 `publishSeconds` between 1 and 120 and below `totalSeconds` to accommodate
 larger catalog publications.
+
+`choam offline-catalog reconcile <index> <origin> <root> <machine> <root-path>`
+compares local MOVE cleanup attempts with one explicitly mapped published
+catalog root. It reads at most 100 journal rows per invocation. Pass
+`--after <cursor>` when the JSON report sets `more`. The cursor advances
+over unrelated rows too, so a page with no findings can still have more work.
+Start at the beginning after compacting or replacing the journal database.
+The report compares recorded evidence. It does not inspect mounted volumes
+or establish whether a destination is currently accessible.

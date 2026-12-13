@@ -70,7 +70,7 @@ private data class CatalogDelta(
 private data class SharedEnrollment(val format: Int, val originId: String, val rootId: String)
 
 class OfflineCatalogCommand : CliktCommand(name = "offline-catalog") {
-    init { subcommands(PublishCatalog(), PullCatalog(), OfflineMaintenanceCommand()) }
+    init { subcommands(PublishCatalog(), PullCatalog(), OfflineMaintenanceCommand(), OfflineReconcileCommand()) }
     override fun run() = Unit
 }
 
