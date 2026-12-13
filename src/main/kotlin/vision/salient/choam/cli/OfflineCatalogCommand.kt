@@ -9,6 +9,8 @@ import com.github.ajalt.clikt.parameters.options.option
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import vision.salient.sietch.core.ObservationSummary
+import vision.salient.sietch.core.readPublishedObservationFreshness
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -89,7 +91,17 @@ private class PublishCatalog : CliktCommand(name = "publish") {
         checkUuid(scope.originId)
         checkUuid(scope.rootId)
         val observationPath = enrollmentPath.parent.resolve(scope.rootId).resolve("observation.json")
-        openCatalogObservation(observationPath).use { publish(it, scope) }
+        openCatalogObservation(observationPath).use { local ->
+            publish(local, scope)
+            if (!withdraw) {
+                val summary = ObservationSummary(
+                    local.originId, local.rootId, local.revision, local.observedAt, local.count,
+                )
+                readPublishedObservationFreshness(observationPath, summary)?.let { validatedAt ->
+                    recordLocalCatalogFreshness(Path.of(index), summary, validatedAt)
+                }
+            }
+        }
     }
 
     private fun publish(local: CatalogObservation, scope: SharedEnrollment) {
@@ -177,6 +189,38 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 }
                 echo("Published revision $revision")
             }
+        }
+    }
+}
+
+private fun recordLocalCatalogFreshness(path: Path, summary: ObservationSummary, validatedAt: Instant) {
+    DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
+        db.createStatement().use { statement ->
+            statement.execute("PRAGMA busy_timeout=3000")
+            statement.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS offline_local_scan_freshness (
+                    origin TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL,
+                    recorded_at TEXT NOT NULL, validated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(origin, root)
+                )
+            """.trimIndent())
+        }
+        db.prepareStatement("""
+            INSERT INTO offline_local_scan_freshness(origin, root, revision, recorded_at, validated_at_ms)
+            SELECT origin, root, revision, observed_at, ? FROM offline_roots
+            WHERE origin=? AND root=? AND revision=? AND observed_at=? AND withdrawn=0
+            ON CONFLICT(origin, root) DO UPDATE SET revision=excluded.revision, recorded_at=excluded.recorded_at,
+                validated_at_ms=excluded.validated_at_ms
+            WHERE offline_local_scan_freshness.revision <> excluded.revision OR
+                  offline_local_scan_freshness.recorded_at <> excluded.recorded_at OR
+                  offline_local_scan_freshness.validated_at_ms < excluded.validated_at_ms
+        """.trimIndent()).use {
+            it.setLong(1, validatedAt.toEpochMilli())
+            it.setString(2, summary.originId)
+            it.setString(3, summary.rootId)
+            it.setLong(4, summary.revision)
+            it.setString(5, summary.observedAt)
+            it.executeUpdate()
         }
     }
 }
