@@ -106,6 +106,7 @@ class MoveCleanupCommand : CliktCommand(
         echo("  Source: ${attempt.sourcePath}")
         echo("  Current source: $sourceCondition")
         echo("  Destination at verification: ${attempt.destinationMachine}:${attempt.destinationPath}")
+        attempt.destinationOrigin?.let { echo("  Bound catalog origin: $it") }
         echo("  Verified bytes: ${attempt.sourceSize}")
         echo("  Verified SHA-256: ${attempt.sourceSha256}")
         attempt.unixFsCid?.let { echo("  UnixFS identity recorded: $it") }

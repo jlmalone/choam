@@ -1,5 +1,6 @@
 package vision.salient.choam.sync
 
+import kotlinx.serialization.json.Json
 import vision.salient.choam.config.MachineProfile
 import java.io.IOException
 import java.nio.file.Files
@@ -35,10 +36,26 @@ internal class MoveCleanupJournal(
         val sourceChangeTime: String?,
         val registryReconciledAt: String? = null,
         val unixFsCid: String? = null,
+        val destinationOrigin: String? = null,
     )
 
     private fun readConnection(): Connection =
         DriverManager.getConnection("jdbc:sqlite:${database.toAbsolutePath().toUri()}?mode=ro")
+
+    // Local operator bindings are independent of mutable profile names and the signed configuration DAG.
+    private val destinationOrigins: Map<String, String> by lazy {
+        val path = database.resolveSibling("observation-identities.json")
+        if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) return@lazy emptyMap()
+        runCatching {
+            Files.newInputStream(path, NOFOLLOW_LINKS).use { stream ->
+                val bytes = stream.readNBytes(65_537)
+                require(bytes.size <= 65_536)
+                Json.decodeFromString<Map<String, String>>(bytes.decodeToString(throwOnInvalidSequence = true)).filterValues {
+                    runCatching { UUID.fromString(it).toString() == it }.getOrDefault(false)
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
 
     private fun hasColumn(connection: Connection, column: String): Boolean =
         connection.createStatement().use { statement ->
@@ -95,11 +112,12 @@ internal class MoveCleanupJournal(
             val changeTime = if (hasColumn(connection, "source_change_time")) "source_change_time" else "NULL"
             val reconciledAt = if (hasColumn(connection, "registry_reconciled_at")) "registry_reconciled_at" else "NULL"
             val unixFsCid = if (hasColumn(connection, "unixfs_cid")) "unixfs_cid" else "NULL"
+            val destinationOrigin = if (hasColumn(connection, "destination_origin")) "destination_origin" else "NULL"
             connection.prepareStatement(
                 """
                 SELECT attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
                        source_sha256, destination_machine, destination_path, authorized_at, outcome, finished_at,
-                       $sourceMachine, $parentKey, $changeTime, $reconciledAt, $unixFsCid
+                       $sourceMachine, $parentKey, $changeTime, $reconciledAt, $unixFsCid, $destinationOrigin
                 FROM move_cleanup_attempts WHERE attempt_id = ?
                 """.trimIndent()
             ).use { statement ->
@@ -110,7 +128,8 @@ internal class MoveCleanupJournal(
                         rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4),
                         rows.getLong(5), rows.getString(6), rows.getString(7), rows.getString(8),
                         rows.getString(9), rows.getString(10), rows.getString(11), rows.getString(12),
-                        rows.getString(13), rows.getString(14), rows.getString(15), rows.getString(16), rows.getString(17)
+                        rows.getString(13), rows.getString(14), rows.getString(15), rows.getString(16), rows.getString(17),
+                        rows.getString(18)
                     )
                 }
             }
@@ -143,7 +162,8 @@ internal class MoveCleanupJournal(
                         source_parent_key TEXT,
                         source_change_time TEXT,
                         registry_reconciled_at TEXT,
-                        unixfs_cid TEXT
+                        unixfs_cid TEXT,
+                        destination_origin TEXT
                     )
                     """.trimIndent()
                 )
@@ -159,7 +179,8 @@ internal class MoveCleanupJournal(
                     ON move_cleanup_attempts(queue_entry_id)
                 """.trimIndent())
             }
-            for (column in listOf("registry_source_machine", "source_parent_key", "source_change_time", "registry_reconciled_at", "unixfs_cid")) {
+            for (column in listOf("registry_source_machine", "source_parent_key", "source_change_time", "registry_reconciled_at",
+                    "unixfs_cid", "destination_origin")) {
                 if (hasColumn(connection, column)) continue
                 try {
                     connection.createStatement().use {
@@ -411,8 +432,8 @@ internal class MoveCleanupJournal(
                     INSERT INTO move_cleanup_attempts
                         (attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
                          source_sha256, destination_machine, destination_path, authorized_at, registry_source_machine,
-                         source_parent_key, source_change_time, unixfs_cid)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         source_parent_key, source_change_time, unixfs_cid, destination_origin)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """.trimIndent()
                 ).use { statement ->
                     statement.setString(1, attempt)
@@ -432,6 +453,7 @@ internal class MoveCleanupJournal(
                     statement.setString(12, sourceParentKey)
                     statement.setString(13, fingerprint.changeTime?.toString())
                     statement.setString(14, unixFsCid)
+                    statement.setString(15, destinationOrigins[destinationMachine])
                     check(statement.executeUpdate() == 1)
                 }
             }

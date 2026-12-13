@@ -77,8 +77,10 @@ not queue a transfer or authorize cleanup. Source capture is limited to
 
 Registry reconciliation can prove a `sha256:<digest>` location and the
 canonical base32 raw CIDv1 derived from the same full-file SHA-256.
-UnixFS and other identifiers require separate evidence. Their rows are
-retained and reported as unresolved.
+When a UnixFS CIDv1 conflicts with those identities, CHOAM can run the
+local Kubo hash-only importer and record an exact alias for the guarded file.
+Catalog-enabled cleanup retains the source if the importer cannot establish
+the existing identity.
 
 `choam move-cleanup <attempt-id> --apply-registry` can reconcile an
 interrupted authorization after independently verifying the destination
@@ -89,13 +91,24 @@ Replay never removes a source file.
 Before removing a verified source, CHOAM stages it in a private
 `.choam-move-<attempt-id>` directory beside the original. It rechecks the
 staged file's identity and digest before unlinking it. A retained staged
-file appears in `choam move-cleanup <attempt-id>`. Registry replay refuses to
-proceed while the original or staged file is present or its absence is unknown.
+file appears in `choam move-cleanup <attempt-id>`. Full source-row
+reconciliation requires both original and staged source absence. When a
+recorded cleanup failed, replay can record the freshly verified destination
+while retaining the source registry row.
 
 `choam move-cleanup <attempt-id> --restore-staged` restores the original
 name using a hard link on the same filesystem. It refuses a different file
 at that name, a changed parent directory, and non-regular staged files.
 The staged link is retained for inspection and does not duplicate file bytes.
+
+For stable catalog correlation, an operator can map CHOAM destination profile
+names to their enrolled Sietch origin UUIDs in the private JSON object
+`~/.choam/observation-identities.json`. Use canonical lowercase UUID values
+and the same enrolled machine IDs used by Darkmesh. New cleanup receipts
+carry the origin binding. `choam offline-catalog reconcile` matches those
+receipts by origin after a profile rename, and uses the supplied machine
+name for legacy receipts. This mapping records an operator assertion and
+does not change transfer or cleanup authorization.
 
 ### Offline catalog maintenance
 

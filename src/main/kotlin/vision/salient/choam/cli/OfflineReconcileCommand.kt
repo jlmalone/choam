@@ -23,7 +23,7 @@ internal class OfflineReconcileCommand : CliktCommand(
     private val index by argument(help = "Local offline catalog index")
     private val origin by argument(help = "Catalog origin UUID")
     private val root by argument(help = "Catalog root UUID")
-    private val machine by argument(help = "Exact CHOAM destination machine name for this root")
+    private val machine by argument(help = "Exact CHOAM destination machine name for receipts without an enrolled origin")
     private val rootPath by argument(help = "Absolute path corresponding to the catalog root on the destination")
     private val after by option("--after", help = "Continue after the last journal row read").long().default(0L)
     private val limit by option("--limit", help = "Maximum journal rows per page (1–100)").int().default(50)
@@ -34,6 +34,7 @@ internal class OfflineReconcileCommand : CliktCommand(
         val catalogEvidence: String,
         val queueEntryId: String?, val verificationRecordedAt: String,
         val cleanupRecordedAt: String?, val registryReconciledAt: String?,
+        val identityEvidence: String,
     )
 
     @Serializable
@@ -47,6 +48,7 @@ internal class OfflineReconcileCommand : CliktCommand(
         val number: Long, val id: String, val machine: String, val destination: String,
         val sha256: String, val size: Long, val outcome: String?, val finishedAt: String?,
         val queueEntryId: String?, val authorizedAt: String, val registryReconciledAt: String?,
+        val destinationOrigin: String?,
     )
 
     private data class CatalogRoot(val revision: Long, val observedAt: String, val withdrawn: Boolean)
@@ -66,7 +68,7 @@ internal class OfflineReconcileCommand : CliktCommand(
                 val catalog = readRoot(db)
                 val now = Instant.now()
                 val findings = rows.take(limit).mapNotNull { row ->
-                    if (row.machine != machine) return@mapNotNull null
+                    if (row.destinationOrigin?.let { it != origin } ?: (row.machine != machine)) return@mapNotNull null
                     val destination = runCatching { Path.of(row.destination) }.getOrNull()
                     val position = destination?.takeIf { it.isAbsolute && it.normalize() == it && it.startsWith(scope) && it != scope }
                         ?.let(scope::relativize) ?: return@mapNotNull null
@@ -74,6 +76,7 @@ internal class OfflineReconcileCommand : CliktCommand(
                     Finding(
                         row.id, relative, row.outcome ?: "PENDING", compare(db, catalog, row, relative, now),
                         row.queueEntryId, row.authorizedAt, row.finishedAt, row.registryReconciledAt,
+                        if (row.destinationOrigin != null) "RECORDED_ORIGIN_BINDING" else "REQUESTED_MACHINE_MAPPING",
                     )
                 }
                 echo(Json.encodeToString(Report.serializer(), Report(
@@ -103,18 +106,18 @@ internal class OfflineReconcileCommand : CliktCommand(
     }
 
     private fun readRows(path: Path): List<Row> = openReadOnly(path).use { db ->
-        val registryEvidence = db.createStatement().use { statement ->
+        val columns = db.createStatement().use { statement ->
             statement.executeQuery("PRAGMA table_info(move_cleanup_attempts)").use { columns ->
-                var present = false
-                while (columns.next()) {
-                    if (columns.getString("name") == "registry_reconciled_at") present = true
+                buildSet {
+                    while (columns.next()) add(columns.getString("name"))
                 }
-                if (present) "registry_reconciled_at" else "NULL"
             }
         }
+        val registryEvidence = if ("registry_reconciled_at" in columns) "registry_reconciled_at" else "NULL"
+        val destinationOrigin = if ("destination_origin" in columns) "destination_origin" else "NULL"
         db.prepareStatement("""
             SELECT rowid, attempt_id, destination_machine, destination_path, source_sha256, source_size,
-                   outcome, finished_at, queue_entry_id, authorized_at, $registryEvidence
+                   outcome, finished_at, queue_entry_id, authorized_at, $registryEvidence, $destinationOrigin
             FROM move_cleanup_attempts WHERE rowid > ? ORDER BY rowid LIMIT ?
         """.trimIndent()).use { statement ->
             statement.setLong(1, after)
@@ -125,6 +128,7 @@ internal class OfflineReconcileCommand : CliktCommand(
                         rows.getLong(1), rows.getString(2), rows.getString(3), rows.getString(4),
                         rows.getString(5), rows.getLong(6), rows.getString(7), rows.getString(8),
                         rows.getString(9), rows.getString(10), rows.getString(11),
+                        rows.getString(12),
                     ))
                 }
             }
