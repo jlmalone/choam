@@ -156,7 +156,7 @@ object SendPreflight {
 
         logger.info { "Pre-flight check: ${filePairs.size} file(s) on ${machine.name} (per-file fallback)" }
 
-        val perFileResult = runPerFileCheck(filePairs, machine, route)
+        val perFileResult = runPerFileCheck(filePairs, machine, route, requireDigest = manifestPairs != null)
         if (perFileResult == null) {
             // Fail closed: if per-file check failed (truncated SSH output, parse error),
             // we can't safely classify files. Treating this as FallThrough would let
@@ -456,14 +456,15 @@ object SendPreflight {
     private fun runPerFileCheck(
         filePairs: List<Pair<File, String>>,
         machine: MachineProfile,
-        route: NetworkRoute
+        route: NetworkRoute,
+        requireDigest: Boolean = false
     ): SendPreflightResult? {
         val user = machine.sshUser ?: return null
         val host = route.targetAddress
         val port = machine.sshPort
         val portArgs = if (port != 22) listOf("-p", "$port") else emptyList()
 
-        val script = buildCheckScript(filePairs)
+        val script = buildCheckScript(filePairs, requireDigest)
 
         val cmd = lowPriority(
             listOf("ssh") + portArgs + listOf(
@@ -489,13 +490,14 @@ object SendPreflight {
             return null
         }
 
-        return parsePerFileCheckOutput(filePairs, res.output, res.exitCode)
+        return parsePerFileCheckOutput(filePairs, res.output, res.exitCode, requireDigest)
     }
 
     internal fun parsePerFileCheckOutput(
         filePairs: List<Pair<File, String>>,
         output: String,
-        exitCode: Int
+        exitCode: Int,
+        requireDigest: Boolean = false
     ): SendPreflightResult? {
         // Fail-closed: any non-zero exit means we can't trust the output.
         // Don't try to parse partial data — return null so the caller can decide.
@@ -508,8 +510,8 @@ object SendPreflight {
 
         // Fail-closed: truncated output (fewer lines than files) means some
         // files weren't checked. We can't classify them safely, so abort.
-        if (lines.size < filePairs.size) {
-            logger.error { "Per-file SSH check returned ${lines.size} lines for ${filePairs.size} files — truncated output" }
+        if (lines.size != filePairs.size) {
+            logger.error { "Per-file SSH check returned ${lines.size} lines for ${filePairs.size} files" }
             return null
         }
 
@@ -522,13 +524,14 @@ object SendPreflight {
 
             val responseLine = lines[idx]  // guaranteed non-null by truncation check above
             val parts = responseLine.split("|")
-            if (parts.size < 3) {
+            if (parts.size != 3) {
                 logger.error { "Per-file SSH check returned malformed line for $remotePath: $responseLine" }
                 return null
             }
 
             when (parts[0]) {
                 "MISSING" -> {
+                    if (parts[1] != "0" || parts[2] != "NONE") return null
                     entries.add(SendManifestEntry(
                         localPath = localFile.absolutePath,
                         remotePath = remotePath,
@@ -549,7 +552,7 @@ object SendPreflight {
             }
 
             val remoteSize = parts[1].toLongOrNull()
-            if (remoteSize == null) {
+            if (remoteSize == null || remoteSize < 0) {
                 logger.error { "Per-file SSH check returned invalid size for $remotePath: $responseLine" }
                 return null
             }
@@ -568,6 +571,10 @@ object SendPreflight {
                     isDatabase = isDb
                 ))
                 continue
+            }
+            if (requireDigest && (remoteChecksum == null || !remoteChecksum.matches(Regex("[0-9a-f]{64}")))) {
+                logger.error { "Per-file SSH check could not establish the destination digest" }
+                return null
             }
 
             if (remoteChecksum != null) {
@@ -649,18 +656,22 @@ object SendPreflight {
      * For each file outputs: EXISTS|SIZE|SHA256  or  MISSING|0|NONE
      * SHA-256 is only computed when the remote file size matches the expected local size.
      */
-    private fun buildCheckScript(filePairs: List<Pair<File, String>>): String {
+    private fun buildCheckScript(filePairs: List<Pair<File, String>>, requireDigest: Boolean): String {
         val sb = StringBuilder()
         for ((localFile, remotePath) in filePairs) {
             val expectedSize = localFile.length()
             val escapedPath = remotePath.replace("'", "'\\''")
+            if (requireDigest) {
+                sb.appendLine("if [ -L '$escapedPath' ] || { [ -e '$escapedPath' ] && [ ! -f '$escapedPath' ]; }; then exit 1; fi")
+            }
             sb.appendLine("""
                 if [ -e '$escapedPath' ]; then
-                    SIZE=${'$'}(stat -f '%z' '$escapedPath' 2>/dev/null || stat -c '%s' '$escapedPath' 2>/dev/null)
+                    SIZE=${'$'}(stat -c '%s' '$escapedPath' 2>/dev/null) ||
+                        SIZE=${'$'}(stat -f '%z' '$escapedPath' 2>/dev/null) || exit 1
                     if [ "${'$'}SIZE" = "$expectedSize" ]; then
-                        HASH=${'$'}(shasum -a 256 '$escapedPath' 2>/dev/null | cut -d' ' -f1)
+                        HASH=${'$'}(shasum -a 256 2>/dev/null < '$escapedPath' | cut -d' ' -f1)
                         if [ -z "${'$'}HASH" ]; then
-                            HASH=${'$'}(sha256sum '$escapedPath' 2>/dev/null | cut -d' ' -f1)
+                            HASH=${'$'}(sha256sum 2>/dev/null < '$escapedPath' | cut -d' ' -f1)
                         fi
                         if [ -z "${'$'}HASH" ]; then
                             HASH="NONE"
