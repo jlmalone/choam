@@ -394,12 +394,17 @@ class QueueProcessor(
     ): SingleResult {
         val srcFile = File(entry.sourcePath)
         val effectiveBwLimit = bandwidthOverride ?: entry.bandwidthLimitKBps
+        val exactDirectoryDestination = entry.mode == TransferMode.MOVE && srcFile.isDirectory &&
+            !entry.destinationPath.endsWith("/")
         val directoryMove = if (entry.mode == TransferMode.MOVE && srcFile.isDirectory) {
-            if (!entry.destinationPath.endsWith("/")) {
-                failWithBackoff(entry, "Directory MOVE requires an explicit destination parent ending in /")
-                return SingleResult.FAILED
-            }
             try {
+                if (exactDirectoryDestination) {
+                    val destination = Path.of(entry.destinationPath)
+                    if (!destination.isAbsolute || destination.parent == null || destination.normalize() != destination) {
+                        failWithBackoff(entry, "Exact directory MOVE requires a normalized absolute destination directory")
+                        return SingleResult.FAILED
+                    }
+                }
                 val previous = MoveCleanupJournal(queue.receiptDatabasePath).latestQueueCleanupAttempt(entry.id)
                 if (previous != null) {
                     failWithBackoff(entry, "Directory MOVE cleanup already began. Inspect the latest attempt with choam move-cleanup $previous.")
@@ -592,7 +597,7 @@ class QueueProcessor(
 
         val result = rsyncEngine.transfer(
             sourcePath = entry.sourcePath,
-            targetPath = entry.destinationPath,
+            targetPath = if (exactDirectoryDestination) "${entry.destinationPath}/" else entry.destinationPath,
             targetMachine = remoteMachine,
             route = route,
             bandwidthLimitKBps = effectiveBwLimit,
@@ -601,9 +606,9 @@ class QueueProcessor(
             // per-directory and manufactures a phantom CONFLICT on the next re-move.
             // alwaysExcludedRsyncPatterns() already includes the manifest name.
             excludePatterns = alwaysExcludedRsyncPatterns(),
-            // Place the source under the destination by basename (<dest>/<name>), matching
-            // what PostTransferVerifier checks. Never merge contents into the parent.
-            appendSourceSlash = false
+            // An exact MOVE destination receives the source contents. A destination
+            // parent receives the source by basename, matching preflight and verification.
+            appendSourceSlash = exactDirectoryDestination
         ) { progress ->
             // Detect file transitions via two signals:
             // 1. fileName changed (primary — works for most files)

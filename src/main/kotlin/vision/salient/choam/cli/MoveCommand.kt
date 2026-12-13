@@ -47,7 +47,7 @@ class MoveCommand : CliktCommand(
     name = "move",
     help = """
         Move a repository from this machine through the verified MOVE processor.
-        Live MOVE requires matching repository directory names on both machines.
+        Live MOVE uses the configured repository directory on the target machine.
         Use --dry-run to preview either transfer direction.
 
     """.trimIndent()
@@ -109,12 +109,11 @@ class MoveCommand : CliktCommand(
             }
             val source = Path.of(sourceRepoPath)
             val target = Path.of(targetRepoPath)
-            val parent = target.parent
-            if (!source.isAbsolute || !target.isAbsolute || parent == null ||
+            if (!source.isAbsolute || !target.isAbsolute || source.parent == null || target.parent == null ||
                 source != source.normalize() || target != target.normalize() ||
-                source.fileName != target.fileName || !Files.isDirectory(source, NOFOLLOW_LINKS)
+                !Files.isDirectory(source, NOFOLLOW_LINKS)
             ) {
-                throw CliktError("Live repository MOVE requires matching, absolute directory paths and a regular source directory.")
+                throw CliktError("Live repository MOVE requires normalized absolute paths and a regular source directory.")
             }
             val lock = QueueRunLock()
             if (!lock.tryAcquire()) throw CliktError("Another queue processor is active. No MOVE was admitted.")
@@ -124,7 +123,7 @@ class MoveCommand : CliktCommand(
                     TransferQueueEntry(
                         sourcePath = source.toString(),
                         destinationMachine = to,
-                        destinationPath = parent.toString().trimEnd('/') + "/",
+                        destinationPath = target.toString(),
                         mode = TransferMode.MOVE
                     )
                 )
@@ -187,12 +186,13 @@ class MoveCommand : CliktCommand(
         val rsyncEngine = RsyncTransferEngine()
         val transferResult = rsyncEngine.transfer(
             sourcePath = sourceRepoPath,
-            targetPath = targetRepoPath,
+            targetPath = targetRepoPath.trimEnd('/') + "/",
             sourceMachine = if (!sourceIsLocal) sourceMachine else null,
             targetMachine = if (!targetIsLocal) targetMachine else null,
             route = route,
             excludePatterns = excludePatterns,
-            dryRun = true
+            dryRun = true,
+            appendSourceSlash = true
         )
 
         when (transferResult) {
