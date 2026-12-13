@@ -625,10 +625,21 @@ private class PullCatalog : CliktCommand(name = "pull") {
                     if (!failure.isIndexContention()) throw failure
                     throw CliktError("Catalog index is busy. Prepared activation retained.", statusCode = CATALOG_DEFERRED_STATUS)
                 }
-                // Spend the local-only retry only when the active revision is known.
-                Files.deleteIfExists(marker)
-                if (current != null && (current.withdrawn || current.revision >= manifest.revision)) return false
-                activatePrepared(indexPath, manifest, envelope.digest, preparedIndex, marker, pending.scanReceipt)
+                if (current != null && (current.withdrawn || current.revision >= manifest.revision)) {
+                    Files.deleteIfExists(marker)
+                    return false
+                }
+                // A normal pull rechecks the peer after one local attempt. An explicitly
+                // offline cycle can keep advancing verified work while transport is unavailable.
+                if (!preparedOnly) Files.deleteIfExists(marker)
+                try {
+                    activatePrepared(indexPath, manifest, envelope.digest, preparedIndex, marker, pending.scanReceipt)
+                } catch (failure: Exception) {
+                    if (preparedOnly && (failure !is CliktError || failure.statusCode != CATALOG_DEFERRED_STATUS)) {
+                        runCatching { Files.deleteIfExists(marker) }.exceptionOrNull()?.let(failure::addSuppressed)
+                    }
+                    throw failure
+                }
                 echo("Resumed local activation of catalog revision ${manifest.revision}")
                 return true
             }
