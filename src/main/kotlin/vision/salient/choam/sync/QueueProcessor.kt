@@ -317,6 +317,7 @@ class QueueProcessor(
         entry: TransferQueueEntry,
         source: File,
         manifest: DirectoryMoveManifest,
+        localMachine: MachineProfile,
         remoteMachine: MachineProfile,
         route: NetworkRoute
     ): VerifyResult {
@@ -333,6 +334,7 @@ class QueueProcessor(
             }
             val journal = MoveCleanupJournal(queue.receiptDatabasePath)
             var removed = 0
+            var registryPending = 0
             for ((relative, fingerprint) in manifest.files) {
                 val file = root.resolve(relative)
                 if (file.toRealPath() != file) {
@@ -350,13 +352,33 @@ class QueueProcessor(
                     if (!cleanup.passed) {
                         return VerifyResult(false, "Directory MOVE cleanup stopped after $removed files: ${cleanup.detail}")
                     }
+                    if (!reconcileMoveRegistry(entry, localMachine, remoteMachine, fileGuard, remoteFile).passed) {
+                        registryPending++
+                    }
                     removed++
                 }
+            }
+            if (registryPending > 0) {
+                echo("  ${entry.id}: $registryPending moved file(s) need registry reconciliation")
             }
             VerifyResult(true, "Authorized directory files removed")
         } catch (error: Exception) {
             VerifyResult(false, "Directory MOVE cleanup requires reconciliation: ${error.message}")
         }
+    }
+
+    private fun reconcileMoveRegistry(
+        entry: TransferQueueEntry,
+        localMachine: MachineProfile,
+        remoteMachine: MachineProfile,
+        guard: SourceGuard,
+        remotePath: String
+    ): VerifyResult {
+        if (entry.noCatalog) return VerifyResult(true, "Catalog skipped")
+        return MoveRegistryReconciler.reconcile(
+            queue.receiptDatabasePath.resolveSibling("unified_registry.db"),
+            localMachine.name, guard.sourcePath, remoteMachine.name, remotePath, guard.fingerprint
+        )
     }
 
     /** Process a single entry with the caller's source guard held. */
@@ -655,7 +677,7 @@ class QueueProcessor(
                 var moveVerificationError: String? = null
 
                 if (directoryMove != null) {
-                    val cleanup = cleanupDirectoryMove(entry, srcFile, directoryMove, remoteMachine, route)
+                    val cleanup = cleanupDirectoryMove(entry, srcFile, directoryMove, localMachine, remoteMachine, route)
                     if (!cleanup.passed) {
                         failWithBackoff(entry, cleanup.detail, bytes)
                         return SingleResult.FAILED

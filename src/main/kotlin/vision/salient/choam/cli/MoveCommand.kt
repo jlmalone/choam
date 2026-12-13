@@ -134,7 +134,7 @@ class MoveCommand : CliktCommand(
                 if (result.completed != 1) {
                     throw CliktError("Repository MOVE did not complete. Check queue entry ${admitted.id}.")
                 }
-                echo("Verified repository files moved. Registry reconciliation is pending.")
+                echo("Verified repository files moved.")
             }
             return
         }
