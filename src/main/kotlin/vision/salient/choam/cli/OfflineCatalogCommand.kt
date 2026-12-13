@@ -249,35 +249,37 @@ private class PublishCatalog : CliktCommand(name = "publish") {
 }
 
 private fun recordCatalogFreshness(path: Path, receipt: CatalogScanReceipt, validatedAt: Instant, peer: Boolean) {
-    val localTable = "offline_local_scan_freshness"
-    val peerTable = "offline_peer_scan_freshness"
-    val table = if (peer) peerTable else localTable
     DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
         db.createStatement().use { statement ->
             statement.execute("PRAGMA busy_timeout=3000")
-            for (name in listOf(localTable, peerTable)) statement.executeUpdate("""
-                CREATE TABLE IF NOT EXISTS $name (
+            statement.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS offline_scan_receipts (
                     origin TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL,
-                    recorded_at TEXT NOT NULL, validated_at_ms INTEGER NOT NULL,
-                    PRIMARY KEY(origin, root)
+                    recorded_at TEXT NOT NULL, digest TEXT NOT NULL,
+                    peer INTEGER NOT NULL CHECK(peer IN (0, 1)), validated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(origin, root, peer)
                 )
             """.trimIndent())
         }
         db.prepareStatement("""
-            INSERT INTO $table(origin, root, revision, recorded_at, validated_at_ms)
-            SELECT origin, root, revision, observed_at, ? FROM offline_roots
+            INSERT INTO offline_scan_receipts(origin, root, revision, recorded_at, digest, peer, validated_at_ms)
+            SELECT origin, root, revision, observed_at, digest, ?, ? FROM offline_roots
             WHERE origin=? AND root=? AND revision=? AND observed_at=? AND withdrawn=0 AND digest=?
-            ON CONFLICT(origin, root) DO UPDATE SET revision=excluded.revision, recorded_at=excluded.recorded_at,
+            ON CONFLICT(origin, root, peer) DO UPDATE SET revision=excluded.revision, recorded_at=excluded.recorded_at,
+                digest=excluded.digest,
                 validated_at_ms=excluded.validated_at_ms
-            WHERE $table.revision <> excluded.revision OR $table.recorded_at <> excluded.recorded_at OR
-                  $table.validated_at_ms < excluded.validated_at_ms
+            WHERE offline_scan_receipts.revision <> excluded.revision OR
+                  offline_scan_receipts.recorded_at <> excluded.recorded_at OR
+                  offline_scan_receipts.digest <> excluded.digest OR
+                  offline_scan_receipts.validated_at_ms < excluded.validated_at_ms
         """.trimIndent()).use {
-            it.setLong(1, validatedAt.toEpochMilli())
-            it.setString(2, receipt.origin)
-            it.setString(3, receipt.root)
-            it.setLong(4, receipt.revision)
-            it.setString(5, receipt.observedAt)
-            it.setString(6, receipt.digest)
+            it.setInt(1, if (peer) 1 else 0)
+            it.setLong(2, validatedAt.toEpochMilli())
+            it.setString(3, receipt.origin)
+            it.setString(4, receipt.root)
+            it.setLong(5, receipt.revision)
+            it.setString(6, receipt.observedAt)
+            it.setString(7, receipt.digest)
             it.executeUpdate()
         }
     }
