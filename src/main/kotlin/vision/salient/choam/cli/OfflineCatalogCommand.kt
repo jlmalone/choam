@@ -38,6 +38,7 @@ internal const val CATALOG_DEFERRED_STATUS = 75
 private val enrollmentJson = Json { ignoreUnknownKeys = true }
 private val sha256Pattern = Regex("[a-f0-9]{64}")
 private const val MAX_SCAN_RECEIPT_BYTES = 1024
+private fun SQLException.isIndexContention(): Boolean = (errorCode and 0xff) in setOf(5, 6)
 
 @Serializable
 private data class CatalogScanReceipt(
@@ -130,7 +131,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
             }
         } catch (failure: SQLException) {
             // Match the primary SQLite result code, including extended busy/locked results.
-            if (failure.errorCode and 0xff !in setOf(5, 6)) throw failure
+            if (!failure.isIndexContention()) throw failure
             throw CliktError("Catalog index is busy. Publication deferred.", statusCode = CATALOG_DEFERRED_STATUS)
         }
     }
@@ -469,18 +470,26 @@ private class PullCatalog : CliktCommand(name = "pull") {
                 val envelope = pending?.envelope
                 val manifest = envelope?.takeIf { it.digest == digest(it.payload) }
                     ?.let { runCatching { decodePagedCatalog(it) }.getOrNull() }
-                // Give a prepared revision one local-only retry. If it still cannot
-                // activate, the next pull must check for a newer peer manifest.
-                Files.deleteIfExists(marker)
-                if (pending == null || envelope == null || manifest == null) return false
-                val preparedIndex = stage.resolve("$expectedRoot.prepared.${envelope.digest}.db")
-                val current = readCursor(indexPath, expectedOrigin, expectedRoot)
-                if (pending.peer != peer || manifest.origin != expectedOrigin || manifest.root != expectedRoot ||
-                    !Files.isRegularFile(preparedIndex, NOFOLLOW_LINKS) ||
-                    current != null && (current.withdrawn || current.revision >= manifest.revision)
-                ) {
+                if (pending == null || envelope == null || manifest == null) {
+                    Files.deleteIfExists(marker)
                     return false
                 }
+                val preparedIndex = stage.resolve("$expectedRoot.prepared.${envelope.digest}.db")
+                if (pending.peer != peer || manifest.origin != expectedOrigin || manifest.root != expectedRoot ||
+                    !Files.isRegularFile(preparedIndex, NOFOLLOW_LINKS)
+                ) {
+                    Files.deleteIfExists(marker)
+                    return false
+                }
+                val current = try {
+                    readCursor(indexPath, expectedOrigin, expectedRoot)
+                } catch (failure: SQLException) {
+                    if (!failure.isIndexContention()) throw failure
+                    throw CliktError("Catalog index is busy. Prepared activation retained.", statusCode = CATALOG_DEFERRED_STATUS)
+                }
+                // Spend the local-only retry only when the active revision is known.
+                Files.deleteIfExists(marker)
+                if (current != null && (current.withdrawn || current.revision >= manifest.revision)) return false
                 activatePrepared(indexPath, manifest, envelope.digest, preparedIndex, marker)
                 echo("Resumed local activation of catalog revision ${manifest.revision}")
                 return true
@@ -489,8 +498,13 @@ private class PullCatalog : CliktCommand(name = "pull") {
     }
 
     private fun activatePrepared(indexPath: Path, manifest: PagedCatalog, digest: String, preparedIndex: Path, marker: Path) {
-        activateSnapshot(indexPath, manifest.header(), digest,
-            expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size, deadline = deadline)
+        try {
+            activateSnapshot(indexPath, manifest.header(), digest,
+                expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size, deadline = deadline)
+        } catch (failure: SQLException) {
+            if (!failure.isIndexContention()) throw failure
+            throw CliktError("Catalog index is busy. Verified pages retained.", statusCode = CATALOG_DEFERRED_STATUS)
+        }
         Files.deleteIfExists(marker)
         Files.deleteIfExists(preparedIndex)
     }
@@ -1033,6 +1047,8 @@ private fun activateSnapshot(
     fun expired() = deadline?.let { System.nanoTime() - it >= 0 } == true
     if (expired()) throw catalogPullDeferred()
     DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
+        val busyMillis = deadline?.let { TimeUnit.NANOSECONDS.toMillis(it - System.nanoTime()).coerceIn(0, 3000) } ?: 3000
+        db.createStatement().use { it.execute("PRAGMA busy_timeout=$busyMillis") }
         if (preparedIndex != null) {
             db.prepareStatement("ATTACH DATABASE ? AS prepared").use {
                 it.setString(1, preparedIndex.toAbsolutePath().toString())
@@ -1040,7 +1056,7 @@ private fun activateSnapshot(
             }
         }
         db.createStatement().use {
-            it.execute("PRAGMA busy_timeout=3000")
+            if (expired()) throw catalogPullDeferred()
             it.execute("PRAGMA temp_store=FILE")
             it.execute("BEGIN IMMEDIATE")
         }
