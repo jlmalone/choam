@@ -116,7 +116,12 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         val publicationPath = cursorPath.resolveSibling("${cursorPath.fileName}.pending-publications")
         var pendingPublications = readEnrollments(publicationPath).intersect(config.enrollmentPaths.toSet())
         var continuations = if (config.continuationScanSeconds == null) emptySet() else {
-            readEnrollments(continuationPath).intersect(config.enrollmentPaths.toSet())
+            val saved = readEnrollments(continuationPath).intersect(config.enrollmentPaths.toSet())
+            // A pending publication proves the scan finished even if writing
+            // its completion was interrupted before clearing the continuation.
+            (saved - pendingPublications).also { active ->
+                if (active != saved) writeMaintenanceState(continuationPath, Json.encodeToString(active))
+            }
         }
         var failures = 0
         var deferredItems = 0
@@ -141,7 +146,11 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                             pendingPublications = updated
                         }
                         if (config.continuationScanSeconds != null) {
-                            val updated = if (finished == CATALOG_DEFERRED_STATUS) continuations + enrollment else continuations - enrollment
+                            val updated = when (finished) {
+                                CATALOG_DEFERRED_STATUS -> continuations + enrollment
+                                0 -> continuations - enrollment
+                                else -> continuations
+                            }
                             if (updated != continuations) {
                                 writeMaintenanceState(continuationPath, Json.encodeToString(updated))
                                 continuations = updated

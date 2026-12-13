@@ -241,7 +241,9 @@ in the normal rotation. It must be at least `scanSeconds`, and together with
 `publishSeconds` and 12 seconds for process exit must fit within
 `totalSeconds`. Later in a cycle, a continuation starts only if its full
 configured window still fits. Otherwise the root keeps its saved work and
-its place in the rotation. A definitive scan result clears the allowance.
+its place in the rotation. A successful scan clears the allowance. A
+temporary failure, including an access denial, preserves an existing
+continuation so the same window is available after recovery.
 If a completed scan's publication is interrupted, maintenance tries publishing
 the installed catalog on that root's next turn before running another scan.
 
