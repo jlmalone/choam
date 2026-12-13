@@ -336,6 +336,12 @@ internal class MoveCleanupJournal(
         val observed = sourceMachine?.let {
             MoveRegistryReconciler.observeDestination(registry, destinationMachine, destination, guard.fingerprint)
         }
+        if (observed?.passed == false) {
+            return CleanupResult(
+                VerifyResult(false, "Verified destination could not be recorded in the registry. Source retained."),
+                observed,
+            )
+        }
         val attempt = UUID.randomUUID().toString()
         val removal = remove(guard, destinationMachine, destination, queueEntryId, sourceMachine, attempt)
         val registryResult = if (removal.passed && sourceMachine != null) {
