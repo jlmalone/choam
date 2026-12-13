@@ -216,6 +216,8 @@ in the normal rotation. It must be at least `scanSeconds`, and together with
 `totalSeconds`. Later in a cycle, a continuation starts only if its full
 configured window still fits. Otherwise the root keeps its saved work and
 its place in the rotation. A definitive scan result clears the allowance.
+If a completed scan's publication is interrupted, maintenance tries publishing
+the installed catalog on that root's next turn before running another scan.
 
 `choam offline-catalog reconcile <index> <origin> <root> <machine> <root-path>`
 compares local MOVE cleanup attempts with one explicitly mapped published

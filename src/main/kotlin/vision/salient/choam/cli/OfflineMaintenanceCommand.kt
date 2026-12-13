@@ -104,8 +104,10 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         val total = localCount + config.peers.size
         val start = reserveNextStart(cursorPath, total)
         val continuationPath = cursorPath.resolveSibling("${cursorPath.fileName}.continuations")
+        val publicationPath = cursorPath.resolveSibling("${cursorPath.fileName}.pending-publications")
+        var pendingPublications = readEnrollments(publicationPath).intersect(config.enrollmentPaths.toSet())
         var continuations = if (config.continuationScanSeconds == null) emptySet() else {
-            readContinuations(continuationPath).intersect(config.enrollmentPaths.toSet())
+            readEnrollments(continuationPath).intersect(config.enrollmentPaths.toSet())
         }
         var failures = 0
         var deferredItems = 0
@@ -121,16 +123,35 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             val status = if (position < localCount) {
                 val enrollment = config.enrollmentPaths[position]
                 val continuing = config.continuationScanSeconds != null && enrollment in continuations
-                scanAndPublish(config, choam, position, deadline, continuing, firstInCycle = offset == 0) { scanStatus ->
-                    if (config.continuationScanSeconds != null) {
-                        val updated = if (scanStatus == CATALOG_DEFERRED_STATUS) continuations + enrollment else continuations - enrollment
-                        if (updated != continuations) {
-                            writeMaintenanceState(continuationPath, Json.encodeToString(updated))
-                            continuations = updated
+                val scanStatus = if (enrollment in pendingPublications) 0 else {
+                    scanRoot(config, position, deadline, continuing, firstInCycle = offset == 0) { finished ->
+                        // Record the successful scan before clearing its continuation.
+                        if (finished == 0) {
+                            val updated = pendingPublications + enrollment
+                            writeMaintenanceState(publicationPath, Json.encodeToString(updated))
+                            pendingPublications = updated
+                        }
+                        if (config.continuationScanSeconds != null) {
+                            val updated = if (finished == CATALOG_DEFERRED_STATUS) continuations + enrollment else continuations - enrollment
+                            if (updated != continuations) {
+                                writeMaintenanceState(continuationPath, Json.encodeToString(updated))
+                                continuations = updated
+                            }
                         }
                     }
-                }.also {
-                    if (it == 77) permissionRequired = true
+                }
+                if (scanStatus == 77) permissionRequired = true
+                if (scanStatus != 0) scanStatus else {
+                    val published = stage(
+                        "publish ${position + 1}", choam + listOf("publish", enrollment, config.indexPath),
+                        config.publishSeconds, deadline,
+                    )
+                    if (published != null && published != CATALOG_DEFERRED_STATUS) {
+                        val updated = pendingPublications - enrollment
+                        writeMaintenanceState(publicationPath, Json.encodeToString(updated))
+                        pendingPublications = updated
+                    }
+                    if (published == 77) 1 else published
                 }
             } else {
                 val peerPosition = position - localCount
@@ -175,11 +196,11 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         return current
     }
 
-    private fun readContinuations(path: Path): Set<String> {
+    private fun readEnrollments(path: Path): Set<String> {
         if (Files.notExists(path, NOFOLLOW_LINKS)) return emptySet()
         return Files.newInputStream(path, NOFOLLOW_LINKS).use {
             val bytes = it.readNBytes(16_385)
-            require(bytes.size <= 16_384) { "Maintenance continuation state is too large" }
+            require(bytes.size <= 16_384) { "Maintenance state is too large" }
             Json.decodeFromString<Set<String>>(bytes.decodeToString(throwOnInvalidSequence = true))
         }
     }
@@ -195,8 +216,8 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         }
     }
 
-    private fun scanAndPublish(
-        config: MaintenanceConfiguration, choam: List<String>, position: Int, deadline: Long,
+    private fun scanRoot(
+        config: MaintenanceConfiguration, position: Int, deadline: Long,
         continuing: Boolean, firstInCycle: Boolean, scanFinished: (Int) -> Unit,
     ): Int? {
         val enrollment = config.enrollmentPaths[position]
@@ -219,14 +240,8 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             "--max-entries", config.maxEntries.toString(), "--max-hash-bytes", config.maxHashBytes.toString(),
             enrollment,
         )
-        val status = stage("scan ${position + 1}", scan, scanSeconds + SCAN_EXIT_ALLOWANCE_SECONDS, scanDeadline)
-        status?.let(scanFinished)
-        if (status != 0) return status
-        val result = stage(
-            "publish ${position + 1}", choam + listOf("publish", enrollment, config.indexPath),
-            config.publishSeconds, deadline
-        )
-        return if (result == 77 || result == CATALOG_DEFERRED_STATUS) 1 else result
+        return stage("scan ${position + 1}", scan, scanSeconds + SCAN_EXIT_ALLOWANCE_SECONDS, scanDeadline)
+            .also { it?.let(scanFinished) }
     }
 
     private fun stage(label: String, command: List<String>, seconds: Long, deadline: Long): Int? {
