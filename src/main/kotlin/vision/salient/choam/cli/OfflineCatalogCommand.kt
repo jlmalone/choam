@@ -6,7 +6,10 @@ import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
 import vision.salient.sietch.core.RootObservation
 import java.nio.file.Files
 import java.nio.file.Path
@@ -20,6 +23,10 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 private const val MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
+private const val PAGED_CATALOG_FORMAT = 3
+private const val MAX_CATALOG_PAGE_BYTES = 1024 * 1024
+private const val MAX_CATALOG_PAGES = 4096
+private const val MAX_PAGED_CATALOG_BYTES = 512L * 1024 * 1024
 private val enrollmentJson = Json { ignoreUnknownKeys = true }
 private val sha256Pattern = Regex("[a-f0-9]{64}")
 
@@ -38,6 +45,15 @@ private data class SharedCatalog(
 
 @Serializable
 private data class SnapshotEnvelope(val format: Int, val digest: String, val payload: String)
+
+@Serializable
+private data class CatalogPageRef(val digest: String, val bytes: Int, val entries: Int)
+
+@Serializable
+private data class PagedCatalog(
+    val origin: String, val root: String, val revision: Long, val observedAt: String,
+    val count: Int, val pages: List<CatalogPageRef>,
+)
 
 @Serializable
 private data class CatalogDelta(
@@ -66,15 +82,16 @@ private class PublishCatalog : CliktCommand(name = "publish") {
     private val index by argument()
     private val withdraw by option("--withdraw").flag()
 
+    @OptIn(ExperimentalSerializationApi::class)
     override fun run() {
         val enrollmentPath = Path.of(enrollment).toAbsolutePath()
         val scope = enrollmentJson.decodeFromString<SharedEnrollment>(readBounded(enrollmentPath))
         require(scope.format == 1)
         checkUuid(scope.originId)
         checkUuid(scope.rootId)
-        val local = Json.decodeFromString<RootObservation>(
-            readBounded(enrollmentPath.parent.resolve(scope.rootId).resolve("observation.json")),
-        )
+        val local = Files.newInputStream(enrollmentPath.parent.resolve(scope.rootId).resolve("observation.json")).use {
+            Json.decodeFromStream<RootObservation>(it)
+        }
         require(local.originId == scope.originId && local.rootId == scope.rootId)
         val directory = Path.of(System.getProperty("user.home"), ".sietch", "shared")
         Files.createDirectories(directory)
@@ -84,7 +101,17 @@ private class PublishCatalog : CliktCommand(name = "publish") {
             java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE,
         ).use { channel ->
             channel.lock().use {
-                val published = if (Files.exists(path)) decodeSnapshot(readBounded(path)) else null
+                val publishedEnvelope = if (Files.exists(path)) decodeEnvelope(readBounded(path)) else null
+                val published = publishedEnvelope?.let { envelope ->
+                    val catalog = if (envelope.format == PAGED_CATALOG_FORMAT) {
+                        val manifest = decodePagedCatalog(envelope)
+                        require(manifest.origin == scope.originId && manifest.root == scope.rootId)
+                        assemblePagedCatalog(manifest) { page ->
+                            readBounded(directory.resolve(pageName(manifest.root, page.digest)))
+                        }
+                    } else decodeSnapshotEnvelope(envelope)
+                    catalog to envelope.digest
+                }
                 val previous = published?.first
                 require(previous == null || previous.origin == local.originId)
                 if (previous?.withdrawn == true) {
@@ -101,7 +128,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     if (withdraw) Instant.now().toString() else local.observedAt, withdraw,
                     if (withdraw) emptyList() else local.files.map {
                         SharedLocation(it.relativePath, it.sha256, it.size, it.verifiedAt)
-                    },
+                    }.sortedBy { it.path },
                 )
                 validate(snapshot)
                 val payload = Json.encodeToString(SharedCatalog.serializer(), snapshot)
@@ -120,7 +147,19 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     return
                 }
                 val envelope = encodeEnvelope(1, payload)
-                val delta = previous?.let { createDelta(it, snapshot, digest(payload)) }
+                if (envelope.toByteArray().size > MAX_SNAPSHOT_BYTES) {
+                    val paged = publishPages(directory, snapshot)
+                    writePublication(path, paged)
+                    val pagedDigest = decodeEnvelope(paged).digest
+                    writePublication(directory.resolve("${snapshot.root}.head"), "$revision $pagedDigest")
+                    pruneDeltas(directory, snapshot.root, revision)
+                    prunePublishedPages(directory, snapshot.root, publishedEnvelope, decodeEnvelope(paged))
+                    activateSnapshot(Path.of(index), snapshot, pagedDigest)
+                    echo("Published paged catalog revision $revision")
+                    return
+                }
+                val delta = previous?.takeIf { publishedEnvelope?.format == 1 }
+                    ?.let { createDelta(it, snapshot, digest(payload)) }
                 if (delta != null) {
                     val encoded = encodeEnvelope(2, Json.encodeToString(CatalogDelta.serializer(), delta))
                     if (encoded.toByteArray().size < envelope.toByteArray().size) {
@@ -130,6 +169,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 writePublication(path, envelope)
                 writePublication(directory.resolve("${snapshot.root}.head"), "$revision ${digest(payload)}")
                 pruneDeltas(directory, snapshot.root, revision)
+                prunePublishedPages(directory, snapshot.root, publishedEnvelope, null)
                 val localIndex = Path.of(index)
                 if (delta != null && readCursor(localIndex, snapshot.origin, snapshot.root)?.revision == delta.baseRevision) {
                     val changed = activateDelta(localIndex, delta)
@@ -171,27 +211,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
                 "else nice -n 19 /bin/cat ${base}.json\"; fi;; " +
                 "*) nice -n 19 /bin/cat ${base}.json\";; esac"
         }
-        val command = mutableListOf("/usr/bin/ssh")
-        sshConfig?.let { command.addAll(listOf("-F", Path.of(it).toAbsolutePath().toString())) }
-        command.addAll(listOf(
-            "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
-            "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", peer,
-            remote,
-        ))
-        val process = ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start()
-        val timer = java.util.Timer(true)
-        timer.schedule(object : java.util.TimerTask() {
-            override fun run() { process.destroyForcibly() }
-        }, 30_000)
-        val bytes = try {
-            val received = process.inputStream.use { it.readNBytes(MAX_SNAPSHOT_BYTES + 1) }
-            require(received.size <= MAX_SNAPSHOT_BYTES)
-            check(process.waitFor(2, TimeUnit.SECONDS) && process.exitValue() == 0) { "Snapshot SSH read failed" }
-            received
-        } finally {
-            timer.cancel()
-            if (process.isAlive) process.destroyForcibly()
-        }
+        val bytes = fetch(remote, MAX_SNAPSHOT_BYTES)
         val response = bytes.decodeToString(throwOnInvalidSequence = true)
         if (response == "unchanged" && current != null) {
             echo("Local index unchanged at revision ${current.revision}, received ${bytes.size} bytes")
@@ -205,10 +225,98 @@ private class PullCatalog : CliktCommand(name = "pull") {
             echo("Local index at revision ${delta.revision}, received ${bytes.size} bytes, changed $rowsChanged locations")
             return
         }
-        val (snapshot, digest) = decodeSnapshot(response)
+        if (envelope.format == PAGED_CATALOG_FORMAT) {
+            val manifest = decodePagedCatalog(envelope)
+            require(manifest.origin == expectedOrigin && manifest.root == expectedRoot) { "Manifest outside enrolled scope" }
+            if (current != null && current.revision == manifest.revision && current.digest == envelope.digest) {
+                echo("Local index unchanged at revision ${current.revision}")
+                return
+            }
+            require(current == null || !current.withdrawn && manifest.revision > current.revision) {
+                "Stale, conflicting, or withdrawn paged snapshot"
+            }
+            pullPages(localIndex, manifest, envelope.digest, bytes.size)
+            return
+        }
+        val snapshot = decodeSnapshotEnvelope(envelope)
         require(snapshot.origin == expectedOrigin && snapshot.root == expectedRoot) { "Snapshot outside enrolled scope" }
-        activateSnapshot(localIndex, snapshot, digest)
+        activateSnapshot(localIndex, snapshot, envelope.digest)
         echo("Local index at revision ${snapshot.revision}, received ${bytes.size} bytes (snapshot)")
+    }
+
+    private fun fetch(remote: String, limit: Int): ByteArray {
+        val command = mutableListOf("/usr/bin/ssh")
+        sshConfig?.let { command.addAll(listOf("-F", Path.of(it).toAbsolutePath().toString())) }
+        command.addAll(listOf(
+            "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
+            "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", peer,
+            remote,
+        ))
+        val process = ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start()
+        val timer = java.util.Timer(true)
+        timer.schedule(object : java.util.TimerTask() {
+            override fun run() { process.destroyForcibly() }
+        }, 30_000)
+        val bytes = try {
+            val received = process.inputStream.use { it.readNBytes(limit + 1) }
+            require(received.size <= limit)
+            check(process.waitFor(2, TimeUnit.SECONDS) && process.exitValue() == 0) { "Snapshot SSH read failed" }
+            received
+        } finally {
+            timer.cancel()
+            if (process.isAlive) process.destroyForcibly()
+        }
+        return bytes
+    }
+
+    private fun pullPages(indexPath: Path, manifest: PagedCatalog, manifestDigest: String, manifestBytes: Int) {
+        val absolute = indexPath.toAbsolutePath()
+        val stage = absolute.resolveSibling(".${absolute.fileName}.catalog-pages")
+        Files.createDirectories(stage)
+        require(Files.isDirectory(stage, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        Files.setPosixFilePermissions(stage, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
+        val root = manifest.root
+        java.nio.channels.FileChannel.open(
+            stage.resolve("$root.lock"),
+            java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE,
+        ).use { channel ->
+            channel.lock().use {
+                val wanted = manifest.pages.map { pageName(root, it.digest) }.toSet()
+                Files.newDirectoryStream(stage, "$root.page.*.json").use { paths ->
+                    paths.filter { it.fileName.toString() !in wanted }.forEach { Files.delete(it) }
+                }
+                var available = 0
+                var fetched = 0
+                var totalBytes = manifestBytes
+                for (page in manifest.pages) {
+                    val name = pageName(root, page.digest)
+                    val path = stage.resolve(name)
+                    val alreadyStaged = Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                        Files.size(path) == page.bytes.toLong() &&
+                        runCatching { decodePage(page, readBounded(path)) }.isSuccess
+                    if (alreadyStaged) {
+                        available++
+                    } else if (fetched < 4 && totalBytes + page.bytes <= MAX_SNAPSHOT_BYTES) {
+                        val received = fetch("nice -n 19 /bin/cat \"\$HOME/.sietch/shared/$name\"", page.bytes)
+                        val payload = received.decodeToString(throwOnInvalidSequence = true)
+                        decodePage(page, payload)
+                        writePublication(path, payload)
+                        totalBytes += received.size
+                        fetched++
+                        available++
+                    }
+                }
+                if (available != manifest.pages.size) {
+                    echo("Staged $available/${manifest.pages.size} catalog pages, received $totalBytes bytes; active revision preserved")
+                    return
+                }
+                val snapshot = assemblePagedCatalog(manifest) { page ->
+                    readBounded(stage.resolve(pageName(root, page.digest)))
+                }
+                activateSnapshot(indexPath, snapshot, manifestDigest)
+                echo("Local index at revision ${snapshot.revision}, received $totalBytes bytes (paged snapshot)")
+            }
+        }
     }
 }
 
@@ -234,12 +342,88 @@ private fun decodeEnvelope(input: String): SnapshotEnvelope {
     return envelope
 }
 
-private fun decodeSnapshot(input: String): Pair<SharedCatalog, String> {
-    val envelope = decodeEnvelope(input)
+private fun decodeSnapshotEnvelope(envelope: SnapshotEnvelope): SharedCatalog {
     require(envelope.format == 1) { "Unsupported catalog snapshot format" }
     val snapshot = Json.decodeFromString<SharedCatalog>(envelope.payload)
     validate(snapshot)
-    return snapshot to envelope.digest
+    return snapshot
+}
+
+private val pageSerializer = ListSerializer(SharedLocation.serializer())
+
+private fun pageName(root: String, digest: String): String = "$root.page.$digest.json"
+
+private fun prunePublishedPages(directory: Path, root: String, previous: SnapshotEnvelope?, current: SnapshotEnvelope?) {
+    if (previous?.format != PAGED_CATALOG_FORMAT && current?.format != PAGED_CATALOG_FORMAT) return
+    val keep = listOfNotNull(previous, current).filter { it.format == PAGED_CATALOG_FORMAT }
+        .flatMap { decodePagedCatalog(it).pages }.map { pageName(root, it.digest) }.toSet()
+    Files.newDirectoryStream(directory, "$root.page.*.json").use { paths ->
+        for (path in paths) {
+            val name = path.fileName.toString()
+            val hash = name.removePrefix("$root.page.").removeSuffix(".json")
+            if (hash.matches(sha256Pattern) && name !in keep) Files.deleteIfExists(path)
+        }
+    }
+}
+
+private fun validatePagedCatalog(manifest: PagedCatalog) {
+    checkUuid(manifest.origin)
+    checkUuid(manifest.root)
+    require(manifest.revision > 0 && manifest.pages.size in 1..MAX_CATALOG_PAGES)
+    Instant.parse(manifest.observedAt)
+    require(manifest.pages.all {
+        it.digest.matches(sha256Pattern) && it.bytes in 1..MAX_CATALOG_PAGE_BYTES && it.entries in 1..512
+    })
+    require(manifest.pages.map { it.digest }.toSet().size == manifest.pages.size)
+    require(manifest.pages.sumOf { it.bytes.toLong() } <= MAX_PAGED_CATALOG_BYTES)
+    require(manifest.pages.sumOf { it.entries } == manifest.count)
+}
+
+private fun decodePagedCatalog(envelope: SnapshotEnvelope): PagedCatalog {
+    require(envelope.format == PAGED_CATALOG_FORMAT)
+    return Json.decodeFromString<PagedCatalog>(envelope.payload).also(::validatePagedCatalog)
+}
+
+private fun decodePage(page: CatalogPageRef, payload: String): List<SharedLocation> {
+    require(payload.toByteArray().size == page.bytes && digest(payload) == page.digest) { "Catalog page digest mismatch" }
+    return Json.decodeFromString(pageSerializer, payload).also { require(it.size == page.entries) }
+}
+
+private fun assemblePagedCatalog(manifest: PagedCatalog, readPage: (CatalogPageRef) -> String): SharedCatalog {
+    val entries = ArrayList<SharedLocation>(manifest.count)
+    manifest.pages.forEach { entries.addAll(decodePage(it, readPage(it))) }
+    return SharedCatalog(manifest.origin, manifest.root, manifest.revision, manifest.observedAt, false, entries)
+        .also(::validate)
+}
+
+private fun publishPages(directory: Path, snapshot: SharedCatalog): String {
+    val locations = snapshot.locations.sortedBy { it.path }
+    val pages = mutableListOf<Pair<CatalogPageRef, String>>()
+    fun addPage(entries: List<SharedLocation>) {
+        val payload = Json.encodeToString(pageSerializer, entries)
+        val size = payload.toByteArray().size
+        if (size <= MAX_CATALOG_PAGE_BYTES) {
+            pages.add(CatalogPageRef(digest(payload), size, entries.size) to payload)
+        } else {
+            require(entries.size > 1) { "One catalog entry exceeds page capacity" }
+            val midpoint = entries.size / 2
+            addPage(entries.subList(0, midpoint))
+            addPage(entries.subList(midpoint, entries.size))
+        }
+    }
+    locations.chunked(512).forEach(::addPage)
+    val manifest = PagedCatalog(
+        snapshot.origin, snapshot.root, snapshot.revision, snapshot.observedAt,
+        locations.size, pages.map { it.first },
+    )
+    validatePagedCatalog(manifest)
+    for ((page, payload) in pages) {
+        val path = directory.resolve(pageName(snapshot.root, page.digest))
+        if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
+            Files.size(path) != page.bytes.toLong() || readBounded(path) != payload
+        ) writePublication(path, payload)
+    }
+    return encodeEnvelope(PAGED_CATALOG_FORMAT, Json.encodeToString(PagedCatalog.serializer(), manifest))
 }
 
 private fun writePublication(target: Path, contents: String) {
