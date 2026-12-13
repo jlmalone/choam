@@ -67,6 +67,7 @@ private data class SnapshotEnvelope(val format: Int, val digest: String, val pay
 @Serializable
 private data class PendingCatalogActivation(
     val peer: String, val envelope: SnapshotEnvelope, val scanReceipt: CatalogScanReceipt? = null,
+    val initialIndex: Boolean = false,
 )
 
 @Serializable
@@ -521,11 +522,25 @@ private class PullCatalog : CliktCommand(name = "pull") {
                     Files.deleteIfExists(marker)
                     return false
                 }
-                val preparedIndex = stage.resolve("$expectedRoot.prepared.${envelope.digest}.db")
+                val kind = if (pending.initialIndex) "seed" else "prepared"
+                val preparedIndex = stage.resolve("$expectedRoot.$kind.${envelope.digest}.db")
                 if (pending.peer != peer || manifest.origin != expectedOrigin || manifest.root != expectedRoot ||
                     !Files.isRegularFile(preparedIndex, NOFOLLOW_LINKS)
                 ) {
                     Files.deleteIfExists(marker)
+                    return false
+                }
+                if (pending.initialIndex) {
+                    checkPullTime()
+                    if (Files.notExists(indexPath, NOFOLLOW_LINKS) &&
+                        readCursor(preparedIndex, expectedOrigin, expectedRoot) == CatalogCursor(manifest.revision, envelope.digest, false) &&
+                        installInitialCatalog(indexPath, preparedIndex)
+                    ) {
+                        Files.deleteIfExists(marker)
+                        echo("Resumed installation of initial catalog revision ${manifest.revision}")
+                        return true
+                    }
+                    abandonInitialCatalog(stage, expectedRoot, envelope.digest, preparedIndex, marker)
                     return false
                 }
                 val current = try {
@@ -608,15 +623,23 @@ private class PullCatalog : CliktCommand(name = "pull") {
                         available++
                     }
                 }
-                if (Files.notExists(indexPath, NOFOLLOW_LINKS)) {
+                val marker = stage.resolve("$root.ready.json")
+                val fallback = stage.resolve("$root.seed-fallback")
+                val useSeed = Files.notExists(indexPath, NOFOLLOW_LINKS) &&
+                    (!Files.isRegularFile(fallback, NOFOLLOW_LINKS) || readBounded(fallback) != manifestDigest)
+                if (useSeed) {
                     val ready = prepareInitialCatalog(seed, stage, manifest, manifestDigest, receipt, ::checkPullTime)
                     if (!ready) throw CliktError("Initial catalog index is still being staged. Received $totalBytes bytes.",
                         statusCode = CATALOG_DEFERRED_STATUS)
+                    val pending = PendingCatalogActivation(peer, envelope, receipt, initialIndex = true)
+                    writePublication(marker, Json.encodeToString(PendingCatalogActivation.serializer(), pending))
                     checkPullTime()
                     if (installInitialCatalog(indexPath, seed)) {
+                        Files.deleteIfExists(marker)
                         echo("Local index at revision ${manifest.revision}, received $totalBytes bytes (initial paged catalog)")
                         return
                     }
+                    abandonInitialCatalog(stage, root, manifestDigest, seed, marker)
                 }
                 Files.deleteIfExists(seed)
                 val preparedPages = prepareCatalogPages(preparedIndex, stage, manifest, manifestDigest, ::checkPullTime)
@@ -625,7 +648,6 @@ private class PullCatalog : CliktCommand(name = "pull") {
                         "Downloaded $available/${manifest.pages.size} pages, prepared $preparedPages, received $totalBytes bytes. Active revision preserved.",
                         statusCode = CATALOG_DEFERRED_STATUS)
                 }
-                val marker = stage.resolve("$root.ready.json")
                 writePublication(marker, Json.encodeToString(PendingCatalogActivation.serializer(), PendingCatalogActivation(peer, envelope, receipt)))
                 activatePrepared(indexPath, manifest, manifestDigest, preparedIndex, marker, receipt)
                 echo("Local index at revision ${manifest.revision}, received $totalBytes bytes (paged snapshot)")
@@ -667,19 +689,29 @@ private fun installInitialCatalog(indexPath: Path, seed: Path): Boolean {
     if (Files.exists(seed.resolveSibling("${seed.fileName}-journal"), NOFOLLOW_LINKS) ||
         Files.exists(seed.resolveSibling("${seed.fileName}-wal"), NOFOLLOW_LINKS)
     ) return false
-    return try {
+    try {
         // Hard link creation is atomic and cannot replace a concurrently
         // created index. The staging directory is a sibling of the live file.
         Files.createLink(indexPath, seed)
-        Files.deleteIfExists(seed)
-        true
     } catch (_: FileAlreadyExistsException) {
-        false
+        return false
     } catch (_: UnsupportedOperationException) {
-        false
+        return false
     } catch (_: FileSystemException) {
-        false
+        return false
     }
+    // An error unlinking the private name cannot undo the successful installation.
+    runCatching { Files.deleteIfExists(seed) }
+    return true
+}
+
+private fun abandonInitialCatalog(directory: Path, root: String, digest: String, seed: Path, marker: Path) {
+    writePublication(directory.resolve("$root.seed-fallback"), digest)
+    Files.deleteIfExists(marker)
+    Files.deleteIfExists(seed)
+    Files.deleteIfExists(seed.resolveSibling("${seed.fileName}-journal"))
+    Files.deleteIfExists(seed.resolveSibling("${seed.fileName}-wal"))
+    Files.deleteIfExists(seed.resolveSibling("${seed.fileName}-shm"))
 }
 
 private fun prepareInitialCatalog(
