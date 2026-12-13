@@ -63,7 +63,9 @@ private data class SharedCatalog(
 private data class SnapshotEnvelope(val format: Int, val digest: String, val payload: String)
 
 @Serializable
-private data class PendingCatalogActivation(val peer: String, val envelope: SnapshotEnvelope)
+private data class PendingCatalogActivation(
+    val peer: String, val envelope: SnapshotEnvelope, val scanReceipt: CatalogScanReceipt? = null,
+)
 
 @Serializable
 private data class CatalogPageRef(val digest: String, val bytes: Int, val entries: Int)
@@ -271,8 +273,15 @@ private class PublishCatalog : CliktCommand(name = "publish") {
 private fun recordCatalogFreshness(path: Path, receipt: CatalogScanReceipt, validatedAt: Instant, peer: Boolean) {
     DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
         db.autoCommit = false
-        db.createStatement().use { statement ->
-            statement.execute("PRAGMA busy_timeout=3000")
+        db.createStatement().use { it.execute("PRAGMA busy_timeout=3000") }
+        recordCatalogFreshness(db, receipt, validatedAt, peer)
+        db.commit()
+    }
+}
+
+private fun recordCatalogFreshness(db: Connection, receipt: CatalogScanReceipt, validatedAt: Instant, peer: Boolean) =
+    db.run {
+        createStatement().use { statement ->
             statement.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS offline_scan_receipts (
                     origin TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -328,9 +337,7 @@ private fun recordCatalogFreshness(path: Path, receipt: CatalogScanReceipt, vali
                 it.executeUpdate()
             }
         }
-        db.commit()
     }
-}
 
 private class PullCatalog : CliktCommand(name = "pull") {
     private val peer by argument()
@@ -380,27 +387,32 @@ private class PullCatalog : CliktCommand(name = "pull") {
         require(separator in 0..(MAX_SCAN_RECEIPT_BYTES + 1)) { "Invalid catalog scan receipt framing" }
         val payload = bytes.copyOfRange(separator + 1, bytes.size)
         require(payload.size <= MAX_SNAPSHOT_BYTES)
-        applyResponse(localIndex, current, payload, bytes.size)
-        if (separator in 1..MAX_SCAN_RECEIPT_BYTES) {
-            val receipt = runCatching {
+        val receipt = if (separator in 1..MAX_SCAN_RECEIPT_BYTES) {
+            runCatching {
                 enrollmentJson.decodeFromString<CatalogScanReceipt>(bytes.decodeToString(0, separator, throwOnInvalidSequence = true))
-            }.getOrNull()
-            if (receipt != null && receipt.origin == expectedOrigin && receipt.root == expectedRoot &&
-                receipt.revision > 0 && receipt.digest.matches(sha256Pattern)
-            ) {
-                val time = runCatching { Instant.parse(receipt.validatedAt) }.getOrNull()
-                if (time != null && time > Instant.EPOCH && !time.isAfter(Instant.now())) {
-                    recordCatalogFreshness(localIndex, receipt, time, peer = true)
-                }
-            }
+            }.getOrNull()?.takeIf { peerReceiptTime(it) != null }
+        } else null
+        val activatedWithReceipt = applyResponse(localIndex, current, payload, bytes.size, receipt)
+        if (!activatedWithReceipt && receipt != null) {
+            peerReceiptTime(receipt)?.let { recordCatalogFreshness(localIndex, receipt, it, peer = true) }
         }
     }
 
-    private fun applyResponse(localIndex: Path, current: CatalogCursor?, bytes: ByteArray, receivedBytes: Int) {
+    private fun peerReceiptTime(receipt: CatalogScanReceipt): Instant? {
+        if (receipt.origin != expectedOrigin || receipt.root != expectedRoot ||
+            receipt.revision <= 0 || !receipt.digest.matches(sha256Pattern)
+        ) return null
+        return runCatching { Instant.parse(receipt.validatedAt) }.getOrNull()
+            ?.takeIf { it > Instant.EPOCH && !it.isAfter(Instant.now()) }
+    }
+
+    private fun applyResponse(
+        localIndex: Path, current: CatalogCursor?, bytes: ByteArray, receivedBytes: Int, receipt: CatalogScanReceipt?,
+    ): Boolean {
         val response = bytes.decodeToString(throwOnInvalidSequence = true)
         if (response == "unchanged" && current != null) {
             echo("Local index unchanged at revision ${current.revision}, received $receivedBytes bytes")
-            return
+            return false
         }
         val envelope = decodeEnvelope(response)
         if (envelope.format == 2) {
@@ -408,25 +420,26 @@ private class PullCatalog : CliktCommand(name = "pull") {
             require(delta.origin == expectedOrigin && delta.root == expectedRoot) { "Delta outside enrolled scope" }
             val rowsChanged = activateDelta(localIndex, delta)
             echo("Local index at revision ${delta.revision}, received $receivedBytes bytes, changed $rowsChanged locations")
-            return
+            return false
         }
         if (envelope.format == PAGED_CATALOG_FORMAT) {
             val manifest = decodePagedCatalog(envelope)
             require(manifest.origin == expectedOrigin && manifest.root == expectedRoot) { "Manifest outside enrolled scope" }
             if (current != null && current.revision == manifest.revision && current.digest == envelope.digest) {
                 echo("Local index unchanged at revision ${current.revision}")
-                return
+                return false
             }
             require(current == null || !current.withdrawn && manifest.revision > current.revision) {
                 "Stale, conflicting, or withdrawn paged snapshot"
             }
-            pullPages(localIndex, manifest, envelope, receivedBytes)
-            return
+            pullPages(localIndex, manifest, envelope, receivedBytes, receipt)
+            return true
         }
         val snapshot = decodeSnapshotEnvelope(envelope)
         require(snapshot.origin == expectedOrigin && snapshot.root == expectedRoot) { "Snapshot outside enrolled scope" }
         activateSnapshot(localIndex, snapshot, envelope.digest, deadline = deadline)
         echo("Local index at revision ${snapshot.revision}, received $receivedBytes bytes (snapshot)")
+        return false
     }
 
     private fun fetch(remote: String, limit: Int): ByteArray {
@@ -490,17 +503,25 @@ private class PullCatalog : CliktCommand(name = "pull") {
                 // Spend the local-only retry only when the active revision is known.
                 Files.deleteIfExists(marker)
                 if (current != null && (current.withdrawn || current.revision >= manifest.revision)) return false
-                activatePrepared(indexPath, manifest, envelope.digest, preparedIndex, marker)
+                activatePrepared(indexPath, manifest, envelope.digest, preparedIndex, marker, pending.scanReceipt)
                 echo("Resumed local activation of catalog revision ${manifest.revision}")
                 return true
             }
         }
     }
 
-    private fun activatePrepared(indexPath: Path, manifest: PagedCatalog, digest: String, preparedIndex: Path, marker: Path) {
+    private fun activatePrepared(
+        indexPath: Path, manifest: PagedCatalog, digest: String, preparedIndex: Path,
+        marker: Path, receipt: CatalogScanReceipt?,
+    ) {
         try {
+            val receiptTime = receipt?.takeIf { it.revision == manifest.revision && it.digest == digest }
+                ?.let(::peerReceiptTime)
             activateSnapshot(indexPath, manifest.header(), digest,
-                expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size, deadline = deadline)
+                expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size, deadline = deadline,
+                beforeCommit = { db ->
+                    if (receipt != null && receiptTime != null) recordCatalogFreshness(db, receipt, receiptTime, peer = true)
+                })
         } catch (failure: SQLException) {
             if (!failure.isIndexContention()) throw failure
             throw CliktError("Catalog index is busy. Verified pages retained.", statusCode = CATALOG_DEFERRED_STATUS)
@@ -509,7 +530,9 @@ private class PullCatalog : CliktCommand(name = "pull") {
         Files.deleteIfExists(preparedIndex)
     }
 
-    private fun pullPages(indexPath: Path, manifest: PagedCatalog, envelope: SnapshotEnvelope, manifestBytes: Int) {
+    private fun pullPages(
+        indexPath: Path, manifest: PagedCatalog, envelope: SnapshotEnvelope, manifestBytes: Int, receipt: CatalogScanReceipt?,
+    ) {
         val manifestDigest = envelope.digest
         val stage = catalogPageStage(indexPath)
         Files.createDirectories(stage)
@@ -556,8 +579,8 @@ private class PullCatalog : CliktCommand(name = "pull") {
                         statusCode = CATALOG_DEFERRED_STATUS)
                 }
                 val marker = stage.resolve("$root.ready.json")
-                writePublication(marker, Json.encodeToString(PendingCatalogActivation.serializer(), PendingCatalogActivation(peer, envelope)))
-                activatePrepared(indexPath, manifest, manifestDigest, preparedIndex, marker)
+                writePublication(marker, Json.encodeToString(PendingCatalogActivation.serializer(), PendingCatalogActivation(peer, envelope, receipt)))
+                activatePrepared(indexPath, manifest, manifestDigest, preparedIndex, marker, receipt)
                 echo("Local index at revision ${manifest.revision}, received $totalBytes bytes (paged snapshot)")
             }
         }
@@ -1043,6 +1066,7 @@ private fun activateSnapshot(
     preparedIndex: Path? = null,
     expectedPages: Int = 0,
     deadline: Long? = null,
+    beforeCommit: (Connection) -> Unit = {},
 ) {
     fun expired() = deadline?.let { System.nanoTime() - it >= 0 } == true
     if (expired()) throw catalogPullDeferred()
@@ -1081,21 +1105,25 @@ private fun activateSnapshot(
                 it.execute("CREATE INDEX IF NOT EXISTS offline_locations_content ON offline_locations(sha256)")
             }
             ensurePathSearchIndex(db)
-            db.prepareStatement("SELECT revision, digest, withdrawn FROM offline_roots WHERE origin=? AND root=?").use {
+            val alreadyActive = db.prepareStatement("SELECT revision, digest, withdrawn FROM offline_roots WHERE origin=? AND root=?").use {
                 it.setString(1, snapshot.origin)
                 it.setString(2, snapshot.root)
                 it.executeQuery().use { rows ->
-                    if (rows.next()) {
+                    if (!rows.next()) false else {
                         val revision = rows.getLong(1)
-                        if (snapshot.revision == revision && digest == rows.getString(2)) {
-                            db.createStatement().use { statement -> statement.execute("COMMIT") }
-                            return
-                        }
-                        require(snapshot.revision > revision && rows.getInt(3) == 0) {
+                        val same = snapshot.revision == revision && digest == rows.getString(2)
+                        require(same || snapshot.revision > revision && rows.getInt(3) == 0) {
                             "Stale, conflicting, or withdrawn snapshot"
                         }
+                        same
                     }
                 }
+            }
+            if (alreadyActive) {
+                beforeCommit(db)
+                if (expired()) throw catalogPullDeferred()
+                db.createStatement().use { it.execute("COMMIT") }
+                return
             }
             if (preparedIndex == null) {
                 db.createStatement().use { statement ->
@@ -1172,6 +1200,7 @@ private fun activateSnapshot(
                 it.setInt(7, if (snapshot.withdrawn) 1 else 0)
                 it.executeUpdate()
             }
+            beforeCommit(db)
             if (expired()) throw catalogPullDeferred()
             db.createStatement().use { it.execute("COMMIT") }
         } catch (failure: Exception) {
