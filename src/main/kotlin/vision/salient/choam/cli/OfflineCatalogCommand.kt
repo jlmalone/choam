@@ -9,6 +9,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
@@ -274,6 +275,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
         java.nio.channels.FileChannel.open(
             stage.resolve("$root.lock"),
             java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE,
+            NOFOLLOW_LINKS,
         ).use { channel ->
             channel.lock().use {
                 val wanted = manifest.pages.map { pageName(root, it.digest) }.toSet()
@@ -286,9 +288,9 @@ private class PullCatalog : CliktCommand(name = "pull") {
                 for (page in manifest.pages) {
                     val name = pageName(root, page.digest)
                     val path = stage.resolve(name)
-                    val alreadyStaged = Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
-                        Files.size(path) == page.bytes.toLong() &&
-                        runCatching { decodePage(page, readBounded(path)) }.isSuccess
+                    // This only counts staged candidates. Activation rechecks every page digest.
+                    val alreadyStaged = Files.isRegularFile(path, NOFOLLOW_LINKS) &&
+                        Files.size(path) == page.bytes.toLong()
                     if (alreadyStaged) {
                         available++
                     } else if (fetched < 4 && totalBytes + page.bytes <= MAX_SNAPSHOT_BYTES) {
@@ -305,7 +307,10 @@ private class PullCatalog : CliktCommand(name = "pull") {
                     echo("Staged $available/${manifest.pages.size} catalog pages, received $totalBytes bytes; active revision preserved")
                     return
                 }
-                activateSnapshot(indexPath, manifest.header(), manifestDigest, pagedLocations(manifest, stage), manifest.count)
+                activateSnapshot(
+                    indexPath, manifest.header(), manifestDigest,
+                    pagedLocations(manifest, stage, discardInvalidCachedPage = true), manifest.count
+                )
                 echo("Local index at revision ${manifest.revision}, received $totalBytes bytes (paged snapshot)")
             }
         }
@@ -384,10 +389,22 @@ private fun decodePage(page: CatalogPageRef, payload: String): List<SharedLocati
 private fun PagedCatalog.header(): SharedCatalog =
     SharedCatalog(origin, root, revision, observedAt, false, emptyList())
 
-private fun pagedLocations(manifest: PagedCatalog, directory: Path): Sequence<SharedLocation> = sequence {
+private fun pagedLocations(
+    manifest: PagedCatalog, directory: Path, discardInvalidCachedPage: Boolean = false,
+): Sequence<SharedLocation> = sequence {
     var previousPath: String? = null
     for (page in manifest.pages) {
-        val entries = decodePage(page, readBounded(directory.resolve(pageName(manifest.root, page.digest))))
+        val path = directory.resolve(pageName(manifest.root, page.digest))
+        val entries = try {
+            require(Files.isRegularFile(path, NOFOLLOW_LINKS)) { "Catalog page is not a regular file" }
+            val bytes = Files.newInputStream(path, NOFOLLOW_LINKS).use { it.readNBytes(page.bytes + 1) }
+            decodePage(page, bytes.decodeToString(throwOnInvalidSequence = true))
+        } catch (error: Exception) {
+            if (discardInvalidCachedPage) {
+                runCatching { Files.deleteIfExists(path) }.exceptionOrNull()?.let(error::addSuppressed)
+            }
+            throw error
+        }
         for (entry in entries) {
             validateLocation(entry)
             require(previousPath?.let { it < entry.path } != false) { "Catalog pages repeat or reorder paths" }
