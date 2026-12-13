@@ -164,8 +164,14 @@ catalog root. It reads at most 100 journal rows per invocation. Pass
 `--after <cursor>` when the JSON report sets `more`. The cursor advances
 over unrelated rows too, so a page with no findings can still have more work.
 Start at the beginning after compacting or replacing the journal database.
-Schema 3 reports the catalog entry's content verification timestamp and
+The report includes the catalog entry's content verification timestamp and
 its order relative to the MOVE verification record. A recent catalog
 observation can reuse a digest verified before the MOVE.
-The report compares recorded evidence. It does not inspect mounted volumes
-or establish whether a destination is currently accessible.
+Schema 4 also supports an explicit local metadata probe. Use
+`--local-root-identity <device:inode>` with a trusted Unix device and inode
+record for the enrolled root. Without the option, reconciliation only reads
+the journal and catalog. With it, the root must resolve to the supplied path
+and match that identity before inspecting up to one local path per finding.
+If the root changes during the probe, path observations are discarded.
+These are filesystem metadata observations. A matching size does not confirm
+current file content or readability. Probes perform no remote calls.

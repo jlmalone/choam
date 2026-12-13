@@ -9,6 +9,11 @@ import com.github.ajalt.clikt.parameters.types.int
 import com.github.ajalt.clikt.parameters.types.long
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.io.IOException
+import java.nio.file.AccessDeniedException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
@@ -27,6 +32,9 @@ internal class OfflineReconcileCommand : CliktCommand(
     private val rootPath by argument(help = "Absolute path corresponding to the catalog root on the destination")
     private val after by option("--after", help = "Continue after the last journal row read").long().default(0L)
     private val limit by option("--limit", help = "Maximum journal rows per page (1–100)").int().default(50)
+    private val localRootIdentity by option(
+        "--local-root-identity", help = "Probe this local root and its reported paths only when its Unix device:inode matches."
+    )
 
     @Serializable
     private data class Finding(
@@ -36,12 +44,14 @@ internal class OfflineReconcileCommand : CliktCommand(
         val cleanupRecordedAt: String?, val registryReconciledAt: String?,
         val identityEvidence: String,
         val catalogContentVerifiedAt: String?, val catalogContentVerificationOrder: String?,
+        val expectedSize: Long, val localPathObservation: String?,
     )
 
     @Serializable
     private data class Report(
         val schema: Int, val origin: String, val root: String,
         val catalogRevision: Long?, val catalogObservedAt: String?,
+        val localRootObservation: String?, val localObservationStartedAt: String?,
         val scanned: Int, val cursor: Long, val more: Boolean, val findings: List<Finding>,
     )
 
@@ -64,10 +74,16 @@ internal class OfflineReconcileCommand : CliktCommand(
         }
         val scope = Path.of(rootPath)
         require(scope.isAbsolute && scope.normalize() == scope) { "Expected an absolute normalized destination root" }
+        val expectedLocalIdentity = localRootIdentity
+        require(expectedLocalIdentity == null || expectedLocalIdentity.matches(Regex("-?[0-9]+:-?[0-9]+"))) {
+            "Expected a Unix device:inode identity"
+        }
+        val localStarted = expectedLocalIdentity?.let { Instant.now().toString() }
+        val initialRoot = expectedLocalIdentity?.let { probeRoot(scope, it) }
         val journal = Path.of(System.getProperty("user.home"), ".choam", "transfer_queue.db")
         try {
             val rows = readRows(journal)
-            openReadOnly(Path.of(index)).use { db ->
+            val catalogReport = openReadOnly(Path.of(index)).use { db ->
                 db.autoCommit = false
                 val catalog = readRoot(db)
                 val now = Instant.now()
@@ -83,18 +99,61 @@ internal class OfflineReconcileCommand : CliktCommand(
                         row.queueEntryId, row.authorizedAt, row.finishedAt, row.registryReconciledAt,
                         if (row.destinationOrigin != null) "RECORDED_ORIGIN_BINDING" else "REQUESTED_MACHINE_MAPPING",
                         comparison.verifiedAt, comparison.verificationOrder,
+                        row.size, null,
                     )
                 }
-                echo(Json.encodeToString(Report.serializer(), Report(
-                    schema = 3, origin = origin, root = root,
+                Report(
+                    schema = 4, origin = origin, root = root,
                     catalogRevision = catalog?.revision, catalogObservedAt = catalog?.observedAt,
+                    localRootObservation = initialRoot, localObservationStartedAt = localStarted,
                     scanned = minOf(rows.size, limit), cursor = rows.take(limit).lastOrNull()?.number ?: after,
                     more = rows.size > limit, findings = findings,
-                )))
+                )
             }
+            val report = if (initialRoot == "ROOT_IDENTITY_MATCHED" && expectedLocalIdentity != null) {
+                val expectedDevice = expectedLocalIdentity.substringBefore(':')
+                val findings = catalogReport.findings.map {
+                    it.copy(localPathObservation = probePath(scope, Path.of(it.path), expectedDevice, it.expectedSize))
+                }
+                if (probeRoot(scope, expectedLocalIdentity) == initialRoot) catalogReport.copy(findings = findings)
+                else catalogReport.copy(localRootObservation = "ROOT_CHANGED_DURING_PROBE")
+            } else catalogReport
+            echo(Json.encodeToString(Report.serializer(), report))
         } catch (error: SQLException) {
             throw CliktError("Could not read the local MOVE journal or offline catalog index.")
         }
+    }
+
+    private fun probeRoot(scope: Path, expected: String): String = observePath {
+        if (scope.toRealPath() != scope) return@observePath "ROOT_PATH_REDIRECTED"
+        val attrs = Files.readAttributes(scope, "unix:dev,ino,isDirectory", NOFOLLOW_LINKS)
+        if (attrs["isDirectory"] != true) "ROOT_NOT_DIRECTORY"
+        else if ("${attrs["dev"]}:${attrs["ino"]}" == expected) "ROOT_IDENTITY_MATCHED"
+        else "ROOT_IDENTITY_MISMATCH"
+    }
+
+    private fun probePath(scope: Path, relative: Path, expectedDevice: String, expectedSize: Long): String = observePath {
+        val path = scope.resolve(relative)
+        if (path.toRealPath() != path) return@observePath "PATH_REDIRECTED"
+        val attrs = Files.readAttributes(path, "unix:dev,size,isRegularFile", NOFOLLOW_LINKS)
+        if (attrs["dev"].toString() != expectedDevice) return@observePath "OTHER_DEVICE"
+        if (attrs["isRegularFile"] != true) return@observePath "NOT_REGULAR_FILE"
+        if (attrs["size"] != expectedSize) return@observePath "SIZE_DIFFERS"
+        "REGULAR_FILE_SIZE_MATCH"
+    }
+
+    private inline fun observePath(probe: () -> String): String = try {
+        probe()
+    } catch (_: NoSuchFileException) {
+        "PATH_MISSING"
+    } catch (_: AccessDeniedException) {
+        "ACCESS_DENIED"
+    } catch (_: IOException) {
+        "OBSERVATION_UNAVAILABLE"
+    } catch (_: UnsupportedOperationException) {
+        "OBSERVATION_UNAVAILABLE"
+    } catch (_: SecurityException) {
+        "ACCESS_DENIED"
     }
 
     private fun openReadOnly(path: Path): Connection {
