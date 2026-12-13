@@ -204,6 +204,12 @@ scan reserves time to publish within the cycle deadline. Set
 `publishSeconds` between 1 and 120 and below `totalSeconds` to accommodate
 larger catalog publications.
 
+Set `continuationScanSeconds` to allow a longer scan after Sietch returns
+exit 75 with saved work. The allowance applies when that root next comes up
+in the normal rotation. It must be at least `scanSeconds`, and together with
+`publishSeconds` and 12 seconds for process exit must fit within
+`totalSeconds`. A definitive scan result clears the continuation allowance.
+
 `choam offline-catalog reconcile <index> <origin> <root> <machine> <root-path>`
 compares local MOVE cleanup attempts with one explicitly mapped published
 catalog root. It reads at most 100 journal rows per invocation. Pass

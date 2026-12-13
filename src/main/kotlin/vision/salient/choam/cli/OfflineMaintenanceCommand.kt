@@ -6,6 +6,7 @@ import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -32,10 +33,13 @@ private data class MaintenanceConfiguration(
     val maxHashBytes: Long = 1_610_612_736,
     val totalSeconds: Long = 110,
     val publishSeconds: Long = 8,
+    val continuationScanSeconds: Long? = null,
 )
 
 @Serializable
 private data class PeerCatalog(val host: String, val origin: String, val root: String)
+
+private const val SCAN_EXIT_ALLOWANCE_SECONDS = 12L
 
 internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help = "Run one bounded offline catalog maintenance cycle") {
     private val configPath by argument("configuration-file")
@@ -83,6 +87,11 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         require(config.scanSeconds in 1..120 && config.maxEntries in 1..20_000 &&
             config.maxHashBytes in 0..2_147_483_648L && config.totalSeconds in 1..300 &&
             config.publishSeconds in 1..120 && config.publishSeconds < config.totalSeconds)
+        config.continuationScanSeconds?.let {
+            require(it in config.scanSeconds..(config.totalSeconds - config.publishSeconds - SCAN_EXIT_ALLOWANCE_SECONDS)) {
+                "Continuation scan time must fit before the publication and process-exit budgets"
+            }
+        }
     }
 
     private fun maintain(config: MaintenanceConfiguration, cursorPath: Path): CycleResult {
@@ -94,6 +103,10 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         val localCount = config.enrollmentPaths.size
         val total = localCount + config.peers.size
         val start = reserveNextStart(cursorPath, total)
+        val continuationPath = cursorPath.resolveSibling("${cursorPath.fileName}.continuations")
+        var continuations = if (config.continuationScanSeconds == null) emptySet() else {
+            readContinuations(continuationPath).intersect(config.enrollmentPaths.toSet())
+        }
         var failures = 0
         var deferredScans = 0
         var permissionRequired = false
@@ -106,7 +119,17 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 break
             }
             val status = if (position < localCount) {
-                scanAndPublish(config, choam, position, deadline).also {
+                val enrollment = config.enrollmentPaths[position]
+                val continuing = config.continuationScanSeconds != null && enrollment in continuations
+                scanAndPublish(config, choam, position, deadline, continuing) { scanStatus ->
+                    if (config.continuationScanSeconds != null) {
+                        val updated = if (scanStatus == 75) continuations + enrollment else continuations - enrollment
+                        if (updated != continuations) {
+                            writeMaintenanceState(continuationPath, Json.encodeToString(updated))
+                            continuations = updated
+                        }
+                    }
+                }.also {
                     if (it == 77) permissionRequired = true
                 }
             } else {
@@ -145,33 +168,50 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 it.readNBytes(16).decodeToString().trim().toIntOrNull()
             }?.takeIf { it in 0 until count } ?: 0
         }
-        val stage = Files.createTempFile(path.parent, "maintenance-cursor-", ".tmp")
+        writeMaintenanceState(path, ((current + 1) % count).toString())
+        return current
+    }
+
+    private fun readContinuations(path: Path): Set<String> {
+        if (Files.notExists(path, NOFOLLOW_LINKS)) return emptySet()
+        return Files.newInputStream(path, NOFOLLOW_LINKS).use {
+            val bytes = it.readNBytes(16_385)
+            require(bytes.size <= 16_384) { "Maintenance continuation state is too large" }
+            Json.decodeFromString<Set<String>>(bytes.decodeToString(throwOnInvalidSequence = true))
+        }
+    }
+
+    private fun writeMaintenanceState(path: Path, contents: String) {
+        val stage = Files.createTempFile(path.parent, "maintenance-state-", ".tmp")
         try {
-            Files.writeString(stage, ((current + 1) % count).toString())
+            Files.writeString(stage, contents)
+            FileChannel.open(stage, WRITE).use { it.force(true) }
             Files.move(stage, path, ATOMIC_MOVE, REPLACE_EXISTING)
         } finally {
             Files.deleteIfExists(stage)
         }
-        return current
     }
 
     private fun scanAndPublish(
         config: MaintenanceConfiguration, choam: List<String>, position: Int, deadline: Long,
+        continuing: Boolean, scanFinished: (Int) -> Unit,
     ): Int? {
         val enrollment = config.enrollmentPaths[position]
         val scanDeadline = deadline - TimeUnit.SECONDS.toNanos(config.publishSeconds)
         val scanAllowance = TimeUnit.NANOSECONDS.toSeconds(scanDeadline - System.nanoTime())
-        if (scanAllowance <= 0) {
+        if (scanAllowance <= SCAN_EXIT_ALLOWANCE_SECONDS) {
             echo("scan ${position + 1} deferred to preserve the publication budget", err = true)
             return null
         }
-        val scanSeconds = minOf(config.scanSeconds, (scanAllowance - 12).coerceAtLeast(1))
+        val scanLimit = if (continuing) requireNotNull(config.continuationScanSeconds) else config.scanSeconds
+        val scanSeconds = minOf(scanLimit, scanAllowance - SCAN_EXIT_ALLOWANCE_SECONDS)
         val scan = listOf(
             config.sietchExecutable, "observe", "--max-seconds", scanSeconds.toString(),
             "--max-entries", config.maxEntries.toString(), "--max-hash-bytes", config.maxHashBytes.toString(),
             enrollment,
         )
-        val status = stage("scan ${position + 1}", scan, scanSeconds + 12, scanDeadline)
+        val status = stage("scan ${position + 1}", scan, scanSeconds + SCAN_EXIT_ALLOWANCE_SECONDS, scanDeadline)
+        status?.let(scanFinished)
         if (status != 0) return status
         val result = stage(
             "publish ${position + 1}", choam + listOf("publish", enrollment, config.indexPath),
