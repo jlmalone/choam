@@ -115,13 +115,13 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             val position = (start + offset) % total
             if (deadline - System.nanoTime() <= 0) {
                 echo("${total - offset} maintenance items deferred to a later cycle", err = true)
-                failures += total - offset
+                deferredItems += total - offset
                 break
             }
             val status = if (position < localCount) {
                 val enrollment = config.enrollmentPaths[position]
                 val continuing = config.continuationScanSeconds != null && enrollment in continuations
-                scanAndPublish(config, choam, position, deadline, continuing) { scanStatus ->
+                scanAndPublish(config, choam, position, deadline, continuing, firstInCycle = offset == 0) { scanStatus ->
                     if (config.continuationScanSeconds != null) {
                         val updated = if (scanStatus == CATALOG_DEFERRED_STATUS) continuations + enrollment else continuations - enrollment
                         if (updated != continuations) {
@@ -157,7 +157,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 statusCode = 77)
             failures != 0 -> CliktError("$failures maintenance stages did not complete")
             deferredItems != 0 -> CliktError(
-                "$deferredItems catalog maintenance items saved progress for a later cycle",
+                "$deferredItems catalog maintenance items will continue in a later cycle",
                 statusCode = CATALOG_DEFERRED_STATUS,
             )
             else -> null
@@ -197,17 +197,23 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
 
     private fun scanAndPublish(
         config: MaintenanceConfiguration, choam: List<String>, position: Int, deadline: Long,
-        continuing: Boolean, scanFinished: (Int) -> Unit,
+        continuing: Boolean, firstInCycle: Boolean, scanFinished: (Int) -> Unit,
     ): Int? {
         val enrollment = config.enrollmentPaths[position]
         val scanDeadline = deadline - TimeUnit.SECONDS.toNanos(config.publishSeconds)
         val scanAllowance = TimeUnit.NANOSECONDS.toSeconds(scanDeadline - System.nanoTime())
         if (scanAllowance <= SCAN_EXIT_ALLOWANCE_SECONDS) {
             echo("scan ${position + 1} deferred to preserve the publication budget", err = true)
-            return null
+            return CATALOG_DEFERRED_STATUS
         }
         val scanLimit = if (continuing) requireNotNull(config.continuationScanSeconds) else config.scanSeconds
         val scanSeconds = minOf(scanLimit, scanAllowance - SCAN_EXIT_ALLOWANCE_SECONDS)
+        if (continuing && !firstInCycle && scanSeconds < scanLimit) {
+            // The cursor already rotates across all roots and peers. Preserve the
+            // continuation until it can start with a fresh maintenance window.
+            echo("scan ${position + 1} deferred until its continuation window fits", err = true)
+            return CATALOG_DEFERRED_STATUS
+        }
         val scan = listOf(
             config.sietchExecutable, "observe", "--max-seconds", scanSeconds.toString(),
             "--max-entries", config.maxEntries.toString(), "--max-hash-bytes", config.maxHashBytes.toString(),

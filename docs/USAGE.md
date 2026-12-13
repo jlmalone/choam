@@ -213,7 +213,9 @@ Set `continuationScanSeconds` to allow a longer scan after Sietch returns
 exit 75 with saved work. The allowance applies when that root next comes up
 in the normal rotation. It must be at least `scanSeconds`, and together with
 `publishSeconds` and 12 seconds for process exit must fit within
-`totalSeconds`. A definitive scan result clears the continuation allowance.
+`totalSeconds`. Later in a cycle, a continuation starts only if its full
+configured window still fits. Otherwise the root keeps its saved work and
+its place in the rotation. A definitive scan result clears the allowance.
 
 `choam offline-catalog reconcile <index> <origin> <root> <machine> <root-path>`
 compares local MOVE cleanup attempts with one explicitly mapped published
