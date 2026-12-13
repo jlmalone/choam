@@ -290,13 +290,11 @@ class MoveCommand : CliktCommand(
          * Compute the target path by replacing the source path prefix with the target prefix.
          * Extracted for testability.
          *
-         * Example: buildTargetPath("/Volumes/EXT-4TB/film/Aliens.mkv", "/Volumes/EXT-4TB/film", "/Users/example/film")
-         *   → "/Users/example/film/Aliens.mkv"
          */
         fun buildTargetPath(sourcePath: String, sourcePrefix: String, targetPrefix: String): String {
             val normalizedSource = sourcePrefix.trimEnd('/')
             val normalizedTarget = targetPrefix.trimEnd('/')
-            return if (sourcePath.startsWith(normalizedSource)) {
+            return if (sourcePath == normalizedSource || sourcePath.startsWith("$normalizedSource/")) {
                 normalizedTarget + sourcePath.removePrefix(normalizedSource)
             } else {
                 // Path doesn't match prefix — return as-is (shouldn't happen in normal usage)
@@ -311,6 +309,7 @@ class MoveCommand : CliktCommand(
          *
          * @return number of entries updated
          */
+        @Deprecated("Legacy registry migration helper. Live MOVE uses verified per-file registry reconciliation.")
         fun updateRegistryAfterMove(
             unifiedDbPath: String,
             fromMachine: String,
@@ -320,6 +319,9 @@ class MoveCommand : CliktCommand(
         ): Long {
             val normalizedFrom = fromPathPrefix.trimEnd('/')
             val normalizedTo = toPathPrefix.trimEnd('/')
+            if (normalizedFrom.isEmpty() || normalizedTo.isEmpty() ||
+                (fromMachine == toMachine && normalizedFrom == normalizedTo)
+            ) return 0
 
             return try {
                 val conn = DriverManager.getConnection("jdbc:sqlite:$unifiedDbPath")
@@ -327,10 +329,14 @@ class MoveCommand : CliktCommand(
 
                 // Find all entries for the source machine under the repo path
                 val selectStmt = conn.prepareStatement(
-                    "SELECT cid, machine_name, file_path, file_size, verified_at, registered_at FROM content_locations WHERE machine_name = ? AND file_path LIKE ?"
+                    """
+                    SELECT cid, machine_name, file_path, file_size, verified_at, registered_at
+                    FROM content_locations WHERE machine_name = ? AND substr(file_path, 1, length(?)) = ?
+                    """.trimIndent()
                 )
                 selectStmt.setString(1, fromMachine)
-                selectStmt.setString(2, "$normalizedFrom/%")
+                selectStmt.setString(2, "$normalizedFrom/")
+                selectStmt.setString(3, "$normalizedFrom/")
                 val rs = selectStmt.executeQuery()
 
                 val insertStmt = conn.prepareStatement("""
