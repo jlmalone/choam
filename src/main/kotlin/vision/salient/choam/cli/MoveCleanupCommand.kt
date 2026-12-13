@@ -105,8 +105,9 @@ class MoveCleanupCommand : CliktCommand(
         val staged = moveCleanupStage(source, attempt.id)
         val interrupted = attempt.outcome == null && attempt.finishedAt == null
         val recorded = attempt.outcome in setOf("REMOVAL_CONFIRMED", "ABSENCE_RECONCILED") && attempt.finishedAt != null
-        if (!recorded && !(interrupted && source.isAbsolute && attempt.sourceParentKey != null)) {
-            throw CliktError("Registry replay requires recorded removal or an interrupted attempt with source parent evidence.")
+        val unconfirmed = attempt.outcome == "REMOVAL_UNCONFIRMED" && attempt.finishedAt != null
+        if (!recorded && !unconfirmed && !(interrupted && source.isAbsolute && attempt.sourceParentKey != null)) {
+            throw CliktError("Registry replay requires a recorded cleanup outcome or an interrupted attempt with source parent evidence.")
         }
         fun requireSourceAbsence() {
             if (!Files.notExists(source, NOFOLLOW_LINKS) || !Files.notExists(staged, NOFOLLOW_LINKS) ||
@@ -127,13 +128,13 @@ class MoveCleanupCommand : CliktCommand(
         val lock = QueueRunLock()
         if (!lock.tryAcquire()) throw CliktError("Another queue processor is active.")
         lock.use {
-            requireSourceAbsence()
+            if (!unconfirmed) requireSourceAbsence()
             val route = NetworkDetector().detectBestRoute(local, remote)
             if (!PostTransferVerifier.verifySingleFile(
                     Path.of(attempt.sourcePath).toFile(), attempt.destinationPath, remote, route, fingerprint
                 )
             ) throw CliktError("Current destination bytes could not be verified.")
-            requireSourceAbsence()
+            if (!unconfirmed) requireSourceAbsence()
             if (interrupted) {
                 val reconciled = try {
                     journal.reconcileInterruptedAbsence(attempt)
@@ -146,6 +147,10 @@ class MoveCleanupCommand : CliktCommand(
             val registry = Path.of(System.getProperty("user.home"), ".choam", "unified_registry.db")
             val observed = MoveRegistryReconciler.observeDestination(registry, remote.name, attempt.destinationPath, fingerprint)
             if (!observed.passed) throw CliktError(observed.detail)
+            if (unconfirmed) {
+                echo("Verified destination location recorded. Source location retained because removal was unconfirmed.")
+                return
+            }
             val result = MoveRegistryReconciler.reconcile(
                 registry,
                 sourceMachine, attempt.sourcePath, remote.name, attempt.destinationPath, fingerprint

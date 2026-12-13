@@ -346,7 +346,9 @@ internal class MoveCleanupJournal(
         } catch (error: Exception) {
             return VerifyResult(false, "Cleanup outcome could not be recorded. Inspect with choam move-cleanup $attempt.")
         }
-        return removal
+        return if (removal.passed) removal else VerifyResult(
+            false, "${removal.detail} Inspect with choam move-cleanup $attempt."
+        )
     }
 }
 
