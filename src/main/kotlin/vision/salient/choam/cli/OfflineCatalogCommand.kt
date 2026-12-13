@@ -549,6 +549,7 @@ private fun prepareCatalogPages(
     return DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
         db.createStatement().use { statement ->
             statement.executeUpdate("CREATE TABLE IF NOT EXISTS prepared_catalog (id INTEGER PRIMARY KEY, digest TEXT NOT NULL, pages INTEGER NOT NULL, last_path TEXT)")
+            statement.executeUpdate("CREATE TABLE IF NOT EXISTS prepared_row_count (id INTEGER PRIMARY KEY, rows INTEGER NOT NULL)")
             statement.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS incoming_locations (
                     path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL, verified_at TEXT NOT NULL
@@ -566,6 +567,15 @@ private fun prepareCatalogPages(
         }
         var pages = checkpoint?.first ?: 0
         var lastPath = checkpoint?.second
+        var preparedRows = db.createStatement().use { statement ->
+            statement.executeQuery("""
+                SELECT COALESCE((SELECT rows FROM prepared_row_count WHERE id=1),
+                                (SELECT COUNT(*) FROM incoming_locations))
+            """.trimIndent()).use { row -> check(row.next()); row.getLong(1) }
+        }
+        require(preparedRows == manifest.pages.asSequence().take(pages).sumOf { it.entries.toLong() }) {
+            "Prepared catalog row count does not match its page cursor"
+        }
         if (checkpoint == null) {
             db.createStatement().use { statement ->
                 statement.executeQuery("SELECT 1 FROM incoming_locations LIMIT 1").use {
@@ -600,6 +610,11 @@ private fun prepareCatalogPages(
             db.prepareStatement("UPDATE prepared_catalog SET pages=?, last_path=? WHERE id=1").use {
                 it.setInt(1, ++pages)
                 it.setString(2, lastPath)
+                check(it.executeUpdate() == 1)
+            }
+            preparedRows += entries.size
+            db.prepareStatement("INSERT OR REPLACE INTO prepared_row_count VALUES (1, ?)").use {
+                it.setLong(1, preparedRows)
                 check(it.executeUpdate() == 1)
             }
             db.commit()
@@ -1044,7 +1059,14 @@ private fun activateSnapshot(
                 }
             } else {
                 db.createStatement().use { statement ->
-                    statement.executeQuery("SELECT digest, pages, (SELECT COUNT(*) FROM prepared.incoming_locations) FROM prepared.prepared_catalog WHERE id=1").use {
+                    val hasRecordedCount = statement.executeQuery(
+                        "SELECT 1 FROM prepared.sqlite_master WHERE type='table' AND name='prepared_row_count'",
+                    ).use { it.next() }
+                    val count = if (hasRecordedCount) """
+                        COALESCE((SELECT rows FROM prepared.prepared_row_count WHERE id=1),
+                                 (SELECT COUNT(*) FROM prepared.incoming_locations))
+                    """.trimIndent() else "(SELECT COUNT(*) FROM prepared.incoming_locations)"
+                    statement.executeQuery("SELECT digest, pages, $count FROM prepared.prepared_catalog WHERE id=1").use {
                         require(it.next() && it.getString(1) == digest && it.getInt(2) == expectedPages && it.getLong(3) == expectedCount.toLong()) {
                             "Prepared catalog does not match its manifest"
                         }
