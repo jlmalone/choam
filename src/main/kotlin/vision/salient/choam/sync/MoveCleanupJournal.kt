@@ -37,6 +37,7 @@ internal class MoveCleanupJournal(
         val registryReconciledAt: String? = null,
         val unixFsCid: String? = null,
         val destinationOrigin: String? = null,
+        val stageParentKey: String? = null,
     )
 
     private fun readConnection(): Connection =
@@ -113,11 +114,12 @@ internal class MoveCleanupJournal(
             val reconciledAt = if (hasColumn(connection, "registry_reconciled_at")) "registry_reconciled_at" else "NULL"
             val unixFsCid = if (hasColumn(connection, "unixfs_cid")) "unixfs_cid" else "NULL"
             val destinationOrigin = if (hasColumn(connection, "destination_origin")) "destination_origin" else "NULL"
+            val stageParentKey = if (hasColumn(connection, "stage_parent_key")) "stage_parent_key" else "NULL"
             connection.prepareStatement(
                 """
                 SELECT attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
                        source_sha256, destination_machine, destination_path, authorized_at, outcome, finished_at,
-                       $sourceMachine, $parentKey, $changeTime, $reconciledAt, $unixFsCid, $destinationOrigin
+                       $sourceMachine, $parentKey, $changeTime, $reconciledAt, $unixFsCid, $destinationOrigin, $stageParentKey
                 FROM move_cleanup_attempts WHERE attempt_id = ?
                 """.trimIndent()
             ).use { statement ->
@@ -129,7 +131,7 @@ internal class MoveCleanupJournal(
                         rows.getLong(5), rows.getString(6), rows.getString(7), rows.getString(8),
                         rows.getString(9), rows.getString(10), rows.getString(11), rows.getString(12),
                         rows.getString(13), rows.getString(14), rows.getString(15), rows.getString(16), rows.getString(17),
-                        rows.getString(18)
+                        rows.getString(18), rows.getString(19)
                     )
                 }
             }
@@ -163,7 +165,8 @@ internal class MoveCleanupJournal(
                         source_change_time TEXT,
                         registry_reconciled_at TEXT,
                         unixfs_cid TEXT,
-                        destination_origin TEXT
+                        destination_origin TEXT,
+                        stage_parent_key TEXT
                     )
                     """.trimIndent()
                 )
@@ -180,7 +183,7 @@ internal class MoveCleanupJournal(
                 """.trimIndent())
             }
             for (column in listOf("registry_source_machine", "source_parent_key", "source_change_time", "registry_reconciled_at",
-                    "unixfs_cid", "destination_origin")) {
+                    "unixfs_cid", "destination_origin", "stage_parent_key")) {
                 if (hasColumn(connection, column)) continue
                 try {
                     connection.createStatement().use {
@@ -278,6 +281,9 @@ internal class MoveCleanupJournal(
 
             val stageParent = moveSourceParentKey(staged)
                 ?: return VerifyResult(false, "The staging directory identity could not be established")
+            if (attempt.stageParentKey != null && stageParent != attempt.stageParentKey) {
+                return VerifyResult(false, "The staging directory differs from the cleanup receipt.")
+            }
             val privatePermissions = PosixFilePermissions.fromString("rwx------")
             if (Files.getPosixFilePermissions(staged.parent, NOFOLLOW_LINKS) != privatePermissions) {
                 return VerifyResult(false, "The staging directory is no longer private")
@@ -475,7 +481,18 @@ internal class MoveCleanupJournal(
         }
 
         val staged = moveCleanupStage(source, attempt)
-        val removal = guard.removeVerifiedMoveSource(staged, sourceParentKey, reverifyDestination)
+        val removal = guard.removeVerifiedMoveSource(staged, sourceParentKey, reverifyDestination) { stageParent ->
+            connection().use { connection ->
+                connection.prepareStatement("""
+                    UPDATE move_cleanup_attempts SET stage_parent_key = ?
+                    WHERE attempt_id = ? AND outcome IS NULL AND stage_parent_key IS NULL
+                """.trimIndent()).use { statement ->
+                    statement.setString(1, stageParent)
+                    statement.setString(2, attempt)
+                    statement.executeUpdate() == 1
+                }
+            }
+        }
         try {
             connection().use { connection ->
                 connection.prepareStatement(

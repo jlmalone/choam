@@ -329,6 +329,11 @@ class SourceGuard private constructor(
     /** Remove the guarded file only after the caller verifies the destination fingerprint. */
     internal fun removeVerifiedMoveSource(
         staged: Path, parentKey: String, reverifyDestination: (() -> Boolean)? = null,
+    ): VerifyResult = removeVerifiedMoveSource(staged, parentKey, reverifyDestination) { true }
+
+    internal fun removeVerifiedMoveSource(
+        staged: Path, parentKey: String, reverifyDestination: (() -> Boolean)?,
+        recordStageParent: (String) -> Boolean,
     ): VerifyResult {
         if (reverifyDestination == null) return VerifyResult(false, "Cleanup requires destination verification after staging")
         if (mode != TransferMode.MOVE || fingerprint.sha256 == null || fingerprint.fileKey == null) {
@@ -354,6 +359,10 @@ class SourceGuard private constructor(
             if (stageParentKey == null || moveSourceParentKey(path) != parentKey) {
                 return VerifyResult(false, "Source or staging parent could not be confirmed")
             }
+            if (!recordStageParent(stageParentKey) || moveSourceParentKey(staged) != stageParentKey ||
+                moveSourceParentKey(path) != parentKey || !Files.notExists(staged, NOFOLLOW_LINKS) ||
+                moveIdentity(path) != fingerprint.copy(sha256 = null)
+            ) return VerifyResult(false, "Source or staging directory changed, or staging could not be recorded. Source retained.")
             Files.move(path, staged, ATOMIC_MOVE)
             val actual = captureMoveFingerprint(staged)
             // Rename can change ctime. The staged object must retain the original inode and bytes.
