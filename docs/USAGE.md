@@ -249,7 +249,7 @@ the installed catalog on that root's next turn before running another scan.
 
 For a root that needs a longer final live pass, set
 `extendedContinuationSeconds` above `continuationScanSeconds` and at most
-3600. It applies only after an ordinary continuation has already deferred
+3600. It applies only after an ordinary continuation has run out of time
 and that local root is first in the regular rotation. That cycle runs only
 that root's scan and publication. Other
 roots and peers keep their turns, and their normal time limits still apply.

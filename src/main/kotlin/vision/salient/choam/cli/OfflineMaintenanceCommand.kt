@@ -45,6 +45,7 @@ private data class PeerCatalog(val host: String, val origin: String, val root: S
 private const val SCAN_EXIT_ALLOWANCE_SECONDS = 12L
 private const val PEER_PULL_SECONDS = 34L
 private const val PEER_EXIT_ALLOWANCE_SECONDS = 2L
+private const val SIETCH_TIME_DEFERRED_STATUS = 79
 
 internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help = "Run one bounded offline catalog maintenance cycle") {
     private val configPath by argument("configuration-file")
@@ -165,7 +166,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 val enrollment = config.enrollmentPaths[position]
                 val continuing = config.continuationScanSeconds != null && enrollment in continuations
                 val scanStatus = if (enrollment in pendingPublications) 0 else {
-                    scanRoot(config, position, deadline, continuing, firstInCycle = offset == 0, extendedSeconds = extended) { finished, usedContinuation ->
+                    scanRoot(config, position, deadline, continuing, firstInCycle = offset == 0, extendedSeconds = extended) { finished, timeLimitedContinuation ->
                         // Record the successful scan before clearing its continuation.
                         if (finished == 0) {
                             val updated = pendingPublications + enrollment
@@ -186,7 +187,8 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                         if (config.extendedContinuationSeconds != null) {
                             val updated = when {
                                 finished == 0 -> extendedCandidates - enrollment
-                                finished == CATALOG_DEFERRED_STATUS && usedContinuation -> extendedCandidates + enrollment
+                                finished == CATALOG_DEFERRED_STATUS && timeLimitedContinuation -> extendedCandidates + enrollment
+                                finished == CATALOG_DEFERRED_STATUS -> extendedCandidates - enrollment
                                 else -> extendedCandidates
                             }
                             if (updated != extendedCandidates) {
@@ -307,13 +309,19 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             "--max-entries", config.maxEntries.toString(), "--max-hash-bytes", config.maxHashBytes.toString(),
             enrollment,
         )
-        return stage("scan ${position + 1}", scan, scanSeconds + SCAN_EXIT_ALLOWANCE_SECONDS, scanDeadline,
+        val status = stage("scan ${position + 1}", scan, scanSeconds + SCAN_EXIT_ALLOWANCE_SECONDS, scanDeadline,
+            classifyScanDeferrals = config.extendedContinuationSeconds != null,
             onStoppedTimeout = { scanFinished(CATALOG_DEFERRED_STATUS, continuing) },
-            onExit = { scanFinished(it, continuing) })
+            onExit = { exit ->
+                val timeLimited = exit == SIETCH_TIME_DEFERRED_STATUS
+                scanFinished(if (timeLimited) CATALOG_DEFERRED_STATUS else exit, continuing && timeLimited)
+            })
+        return if (status == SIETCH_TIME_DEFERRED_STATUS) CATALOG_DEFERRED_STATUS else status
     }
 
     private fun stage(
         label: String, command: List<String>, seconds: Long, deadline: Long,
+        classifyScanDeferrals: Boolean = false,
         onStoppedTimeout: () -> Unit = {}, onExit: (Int) -> Unit = {},
     ): Int? {
         var status: Int? = null
@@ -326,6 +334,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             }
             runCatching {
                 val builder = ProcessBuilder(listOf("/usr/bin/nice", "-n", "19") + command).inheritIO()
+                if (classifyScanDeferrals) builder.environment()["SIETCH_CLASSIFY_DEFERRALS"] = "1"
                 if (completionReceipt) builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 val process = builder.start()
                 try {
