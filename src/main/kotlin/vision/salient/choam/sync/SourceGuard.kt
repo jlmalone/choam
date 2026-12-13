@@ -225,12 +225,13 @@ class SourceGuard private constructor(
 
         internal fun sha256(file: File): String = sha256(file.toPath())
 
-        private fun sha256(path: Path, vararg options: OpenOption): String {
+        private fun sha256(path: Path, vararg options: OpenOption, check: () -> Unit = {}): String {
             val digest = MessageDigest.getInstance("SHA-256")
             val buffer = ByteArray(65536)
             Files.newInputStream(path, *options).buffered().use { input ->
                 var bytesRead = input.read(buffer)
                 while (bytesRead != -1) {
+                    check()
                     digest.update(buffer, 0, bytesRead)
                     bytesRead = input.read(buffer)
                 }
@@ -238,9 +239,9 @@ class SourceGuard private constructor(
             return digest.digest().joinToString("") { "%02x".format(it) }
         }
 
-        internal fun captureMoveFingerprint(path: Path): SourceFingerprint {
+        internal fun captureMoveFingerprint(path: Path, check: () -> Unit = {}): SourceFingerprint {
             val identity = moveIdentity(path)
-            val digest = sha256(path, NOFOLLOW_LINKS)
+            val digest = sha256(path, NOFOLLOW_LINKS, check = check)
             if (moveIdentity(path) != identity) throw IOException("MOVE source changed during fingerprint capture")
             return identity.copy(sha256 = digest)
         }

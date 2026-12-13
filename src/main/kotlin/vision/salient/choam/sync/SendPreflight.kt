@@ -90,7 +90,8 @@ object SendPreflight {
         machine: MachineProfile,
         route: NetworkRoute,
         manifestPairs: List<Pair<File, String>>? = null,
-        requireTrustedHost: Boolean = manifestPairs != null
+        requireTrustedHost: Boolean = manifestPairs != null,
+        manifestTimeoutSeconds: Long = SSH_PROBE_TIMEOUT_SEC
     ): PreflightOutcome {
         val user = machine.sshUser ?: run {
             logger.warn { "No SSH user for ${machine.name} — cannot run pre-flight check" }
@@ -157,7 +158,7 @@ object SendPreflight {
 
         logger.info { "Pre-flight check: ${filePairs.size} file(s) on ${machine.name} (per-file fallback)" }
 
-        val perFileResult = if (manifestPairs != null) checkManifestFiles(manifestPairs, machine, route)
+        val perFileResult = if (manifestPairs != null) checkManifestFiles(manifestPairs, machine, route, manifestTimeoutSeconds)
             else runPerFileCheck(filePairs, machine, route, requireTrustedHost = requireTrustedHost)
         if (perFileResult == null) {
             // Fail closed: if per-file check failed (truncated SSH output, parse error),
@@ -170,9 +171,9 @@ object SendPreflight {
     }
 
     private fun checkManifestFiles(
-        manifest: List<Pair<File, String>>, machine: MachineProfile, route: NetworkRoute,
+        manifest: List<Pair<File, String>>, machine: MachineProfile, route: NetworkRoute, timeoutSeconds: Long,
     ): SendPreflightResult? {
-        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(SSH_PROBE_TIMEOUT_SEC)
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(timeoutSeconds)
         val entries = ArrayList<SendManifestEntry>(manifest.size)
         for (batch in manifest.asSequence().chunked(200)) {
             val remaining = java.util.concurrent.TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime())

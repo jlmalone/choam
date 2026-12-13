@@ -14,7 +14,10 @@ internal class DirectoryMoveManifest private constructor(
     val files: Map<String, SourceFingerprint>
 ) {
     companion object {
-        fun capture(source: Path, exclusions: List<String> = emptyList()): DirectoryMoveManifest {
+        fun capture(
+            source: Path, exclusions: List<String> = emptyList(), maxEntries: Int = Int.MAX_VALUE,
+            check: () -> Unit = {},
+        ): DirectoryMoveManifest {
             val excluded = DirectoryMoveExclusions(exclusions)
             val root = Files.readAttributes(source, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
             val rootKey = root.fileKey()
@@ -24,8 +27,15 @@ internal class DirectoryMoveManifest private constructor(
             val filesystem = Files.getFileStore(source)
             val captured = linkedMapOf<String, SourceFingerprint>()
             val directories = mutableMapOf<Path, BasicFileAttributes>()
+            var entries = 0
+            fun checkEntry() {
+                check()
+                if (entries >= maxEntries) throw IOException("MOVE manifest entry budget exhausted")
+                entries++
+            }
             Files.walkFileTree(source, object : SimpleFileVisitor<Path>() {
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    checkEntry()
                     if (dir != source && dir.fileName.toString().startsWith(".choam-move-")) {
                         throw IOException("Source contains an unresolved MOVE staging directory")
                     }
@@ -42,6 +52,7 @@ internal class DirectoryMoveManifest private constructor(
                 }
 
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    checkEntry()
                     val relative = source.relativize(file)
                     if (excluded.matches(relative, directory = false)) return FileVisitResult.CONTINUE
                     val name = relative.toString()
@@ -49,7 +60,7 @@ internal class DirectoryMoveManifest private constructor(
                     if (!attrs.isRegularFile || attrs.fileKey() == null || Files.getFileStore(file) != filesystem) {
                         throw IOException("MOVE source contains a non-regular or unidentified file")
                     }
-                    val fingerprint = SourceGuard.captureMoveFingerprint(file)
+                    val fingerprint = SourceGuard.captureMoveFingerprint(file, check)
                     if (attrs.fileKey() != fingerprint.fileKey || attrs.size() != fingerprint.size ||
                         attrs.lastModifiedTime().toInstant() != fingerprint.mtime
                     ) {
@@ -60,6 +71,7 @@ internal class DirectoryMoveManifest private constructor(
                 }
             })
             for ((dir, before) in directories) {
+                check()
                 val after = Files.readAttributes(dir, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
                 if (!after.isDirectory || before.fileKey() != after.fileKey() ||
                     before.lastModifiedTime() != after.lastModifiedTime()

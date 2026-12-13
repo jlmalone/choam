@@ -62,6 +62,7 @@ class MoveCommand : CliktCommand(
     private val from by option("--from", help = "Source machine name").required()
     private val to by option("--to", help = "Target machine name").required()
     private val dryRun by option("--dry-run", "-n", help = "Show what would be moved without transferring or deleting").flag()
+    private val plan by option("--plan", help = "Check contents and estimate space from the source machine without moving files.").flag()
     private val sourceExecution by option("--source-execution", hidden = true)
 
     override fun run() {
@@ -97,7 +98,8 @@ class MoveCommand : CliktCommand(
 
         val repoConfig = config.repositories[repo]
         val excludePatterns = repoConfig?.excludePatterns ?: config.defaultSyncRules.excludePatterns
-        if (sourceExecution != null && dryRun) throw CliktError("Source execution requires live MOVE.")
+        if (dryRun && plan) throw CliktError("Choose either --dry-run or --plan.")
+        if (sourceExecution != null && (dryRun || plan)) throw CliktError("Source execution requires live MOVE.")
         if (!dryRun) {
             val localMachine = TargetResolver(config).findLocalMachine()
             val customExclusions = excludePatterns.filterNot { it in alwaysExcludedRsyncPatterns() }
@@ -112,6 +114,11 @@ class MoveCommand : CliktCommand(
                 source != source.normalize() || target != target.normalize()
             ) {
                 throw CliktError("Live repository MOVE requires normalized absolute repository paths.")
+            }
+            if (plan) {
+                if (localMachine != sourceMachine) throw CliktError("Run the repository plan on the configured source machine.")
+                echo(RepositoryMovePlan.create(source, target, sourceMachine, targetMachine, customExclusions))
+                return
             }
             val binding = requestBinding(source, target, sourceMachine, targetMachine, excludePatterns)
             if (sourceExecution != null && (localMachine != sourceMachine || sourceExecution != binding)) {

@@ -65,6 +65,16 @@ MOVE requires an existing trusted SSH host key for its selected route.
 The connection checks, transfer, verification, and cleanup replay do
 not enroll new host keys.
 
+Run `choam move <repository> --from <source> --to <destination> --plan`
+on the source machine. The JSON output separates eligible logical bytes,
+bytes already verified at the destination, missing bytes, and conflicts.
+Reported destination capacity comes from the nearest existing directory.
+The projected free space subtracts missing logical bytes when no conflicts
+are present. Filesystem allocation, snapshots, hard links, concurrent changes,
+and physical drive independence require separate evidence. The plan does
+not queue a transfer or authorize cleanup. Source capture is limited to
+100,000 entries and a five-minute deadline.
+
 Registry reconciliation can prove a `sha256:<digest>` location and the
 canonical base32 raw CIDv1 derived from the same full-file SHA-256.
 UnixFS and other identifiers require separate evidence. Their rows are
