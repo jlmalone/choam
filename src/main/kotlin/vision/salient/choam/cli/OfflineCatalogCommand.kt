@@ -47,6 +47,7 @@ private fun SQLException.isIndexContention(): Boolean = (errorCode and 0xff) in 
 private data class CatalogScanReceipt(
     val origin: String, val root: String, val revision: Long, val digest: String, val observedAt: String, val validatedAt: String,
     val snapshotKind: String? = null,
+    val verityFiles: Boolean = false,
 )
 
 @Serializable
@@ -217,7 +218,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
         fun scanReceipt(digest: String): CatalogScanReceipt? = validation?.let {
             CatalogScanReceipt(
                 local.originId, local.rootId, local.revision, digest, local.observedAt,
-                it.validatedAt.toString(), it.snapshotKind?.name,
+                it.validatedAt.toString(), it.snapshotKind?.name, it.verityFiles,
             )
         }
         fun saveLocalReceipt(digest: String): (Connection) -> Unit {
@@ -455,8 +456,11 @@ private fun recordCatalogFreshness(db: Connection, receipt: CatalogScanReceipt, 
             it.setString(7, receipt.digest)
             it.executeUpdate()
         }
-        val snapshotKind = ObservationSourceKind.entries.firstOrNull { it.name == receipt.snapshotKind }
-        if (snapshotKind != null) {
+        // This relation carries the validation label for an exact receipt.
+        // A real snapshot takes precedence over sealed files on a live root.
+        val validationKind = ObservationSourceKind.entries.firstOrNull { it.name == receipt.snapshotKind }?.name
+            ?: "FS_VERITY_FILES".takeIf { receipt.verityFiles }
+        if (validationKind != null) {
             db.prepareStatement("""
                 INSERT INTO offline_scan_snapshot_kinds(origin, root, peer, digest, validated_at_ms, snapshot_kind)
                 SELECT origin, root, peer, digest, validated_at_ms, ? FROM offline_scan_receipts
@@ -464,7 +468,7 @@ private fun recordCatalogFreshness(db: Connection, receipt: CatalogScanReceipt, 
                 ON CONFLICT(origin, root, peer) DO UPDATE SET digest=excluded.digest,
                     validated_at_ms=excluded.validated_at_ms, snapshot_kind=excluded.snapshot_kind
             """.trimIndent()).use {
-                it.setString(1, snapshotKind.name)
+                it.setString(1, validationKind)
                 it.setString(2, receipt.origin)
                 it.setString(3, receipt.root)
                 it.setInt(4, if (peer) 1 else 0)
