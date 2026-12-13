@@ -14,6 +14,7 @@ import vision.salient.choam.sync.PreflightOutcome
 import vision.salient.choam.sync.SendFileStatus
 import vision.salient.choam.sync.SendPreflight
 import vision.salient.choam.sync.SourceGuard
+import vision.salient.choam.sync.SourceFingerprint
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -36,6 +37,7 @@ internal object RepositoryMovePlan {
         val uniqueSourceLogicalBytes: Long,
         val logicalBytesWithRetainedHardLinks: Long,
         val logicalBytesWithUnknownLinkCount: Long,
+        val reportedAllocatedSourceBytes: Long?,
     )
 
     fun create(
@@ -109,6 +111,11 @@ internal object RepositoryMovePlan {
         }
         val capacityTimeout = TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime()).coerceAtMost(10)
         val available = if (capacityTimeout > 0) readAvailableBytes(destination, remote, route, capacityTimeout) else null
+        val representatives = byIdentity.values.map { links ->
+            val (relative, fingerprint) = links.first()
+            source.resolve(relative) to fingerprint
+        }
+        val allocated = readAllocatedBytes(representatives, deadline)
         return Json.encodeToString(Plan.serializer(), Plan(
             eligibleFiles = manifest.files.size, eligibleLogicalBytes = logicalBytes,
             verifiedDestinationBytes = alreadyVerified, missingDestinationBytes = missingBytes,
@@ -119,7 +126,49 @@ internal object RepositoryMovePlan {
             uniqueSourceLogicalBytes = uniqueBytes,
             logicalBytesWithRetainedHardLinks = retainedLinkBytes,
             logicalBytesWithUnknownLinkCount = unknownLinkBytes,
+            reportedAllocatedSourceBytes = allocated,
         ))
+    }
+
+    /** Measure filesystem-reported allocation once per inode, without inferring reclaimable space. */
+    private fun readAllocatedBytes(files: List<Pair<Path, SourceFingerprint>>, deadline: Long): Long? {
+        val platform = System.getProperty("os.name")
+        val command = when {
+            platform.startsWith("Mac") -> listOf("/usr/bin/stat", "-f", "%b|512|%z|%d|%i")
+            platform == "Linux" -> listOf("/usr/bin/stat", "-c", "%b|%B|%s|%d|%i")
+            else -> return null
+        }
+        var total = 0L
+        for (batch in files.chunked(48)) {
+            val remaining = TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime()).coerceAtMost(10)
+            if (remaining < 1) return null
+            val paths = batch.map { it.first.toString() }
+            if (paths.sumOf { it.toByteArray(Charsets.UTF_8).size + 1 } > 64 * 1024) return null
+            val result = runCatching {
+                runBounded(lowPriority(command + paths), timeoutSeconds = remaining)
+            }.getOrNull() ?: return null
+            if (!result.ok) return null
+            val rows = result.output.trim().lines()
+            if (rows.size != batch.size) return null
+            for ((index, row) in rows.withIndex()) {
+                if (deadline - System.nanoTime() <= 0) return null
+                val (file, fingerprint) = batch[index]
+                val fields = row.split('|').map { it.toLongOrNull() ?: return null }
+                if (fields.size != 5) return null
+                val (blocks, unit, size, device, inode) = fields
+                val identity = runCatching {
+                    Files.readAttributes(file, "unix:dev,ino", NOFOLLOW_LINKS)
+                }.getOrNull() ?: return null
+                if (blocks < 0 || unit <= 0) return null
+                if (size != fingerprint.size ||
+                    (identity["dev"] as? Number)?.toLong() != device ||
+                    (identity["ino"] as? Number)?.toLong() != inode ||
+                    runCatching { SourceGuard.moveIdentity(file) }.getOrNull() != fingerprint.copy(sha256 = null)
+                ) throw CliktError("The source changed during MOVE allocation measurement")
+                total = runCatching { Math.addExact(total, Math.multiplyExact(blocks, unit)) }.getOrNull() ?: return null
+            }
+        }
+        return total
     }
 
     private fun readAvailableBytes(destination: Path, remote: MachineProfile, route: NetworkRoute, timeout: Long): Long? {
