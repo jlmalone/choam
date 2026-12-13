@@ -260,19 +260,21 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             enrollment,
         )
         return stage("scan ${position + 1}", scan, scanSeconds + SCAN_EXIT_ALLOWANCE_SECONDS, scanDeadline,
-            onStoppedTimeout = { scanFinished(CATALOG_DEFERRED_STATUS) })
-            .also { it?.let(scanFinished) }
+            onStoppedTimeout = { scanFinished(CATALOG_DEFERRED_STATUS) }, onExit = scanFinished)
     }
 
     private fun stage(
         label: String, command: List<String>, seconds: Long, deadline: Long,
-        onStoppedTimeout: () -> Unit = {},
+        onStoppedTimeout: () -> Unit = {}, onExit: (Int) -> Unit = {},
     ): Int? {
         var status: Int? = null
         val elapsed = measureTimeMillis {
             val start = System.nanoTime()
             val stageDeadline = minOf(start + TimeUnit.SECONDS.toNanos(seconds), deadline - TimeUnit.SECONDS.toNanos(1))
-            if (stageDeadline <= start) return null
+            if (stageDeadline <= start) {
+                echo("$label deferred before launch to preserve the maintenance deadline", err = true)
+                return CATALOG_DEFERRED_STATUS
+            }
             runCatching {
                 val builder = ProcessBuilder(listOf("/usr/bin/nice", "-n", "19") + command).inheritIO()
                 if (completionReceipt) builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
@@ -306,6 +308,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 echo("$label could not complete: ${it.javaClass.simpleName}", err = true)
             }
         }
+        status?.let(onExit)
         echo("$label elapsedMs=$elapsed exit=${status ?: "timeout-or-launch-failure"}", err = true)
         return status
     }
