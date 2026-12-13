@@ -1,0 +1,9 @@
+{
+  "catalogFormats": [1, 2, 3],
+  "availableCapabilities": [
+    "legacy-catalog",
+    "offline-catalog",
+    "transfer-queue",
+    "database-transfer"
+  ]
+}

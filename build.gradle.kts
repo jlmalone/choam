@@ -65,6 +65,7 @@ if (providers.gradleProperty("releaseArtifact").orNull == "true") {
         main {
             contents {
                 from("SIETCH_RELEASE_REVISION")
+                from("release-capabilities.json")
             }
         }
     }

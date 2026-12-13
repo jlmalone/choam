@@ -88,6 +88,14 @@ jobs:
           printf 'jar_digest=%s\n' "$(shasum -a 256 "$packaged" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           version=${jar#sietch-core-}
           printf 'jar_version=%s\n' "${version%.jar}" >> "$GITHUB_OUTPUT"
+          unzip -p "$zip" "${prefix}/release-capabilities.json" > "$packaged"
+          cmp -s release-capabilities.json "$packaged"
+          jq -e '
+            (.catalogFormats | type == "array" and length > 0 and length == (unique | length)
+              and all(.[]; type == "number" and . > 0 and floor == .))
+            and (.availableCapabilities | type == "array" and length > 0 and length == (unique | length)
+              and all(.[]; type == "string" and test("^[a-z0-9]+(-[a-z0-9]+)*$")))
+          ' "$packaged" >/dev/null
 
       - name: Compute SHA256 of release zip
         id: sha
@@ -123,6 +131,7 @@ jobs:
           ZIP="choam/build/distributions/choam-${VERSION}.zip"
           BYTES=$(stat -c %s "$ZIP")
           SOURCE=$(git -C choam rev-parse --verify HEAD)
+          CAPABILITIES="$PWD/choam/release-capabilities.json"
           URL="https://github.com/jlmalone/homebrew-tap/releases/download/choam-v${VERSION}/choam-${VERSION}.zip"
 
           git clone https://x-access-token:${GH_TOKEN}@github.com/jlmalone/homebrew-tap.git /tmp/homebrew-tap
@@ -162,7 +171,8 @@ jobs:
           tap_commit=$(git rev-parse --verify HEAD)
           jq --arg version "$VERSION" --arg url "$URL" --arg digest "$SHA" --arg source "$SOURCE" \
             --argjson bytes "$BYTES" --arg tap "$tap_commit" --arg sietch "$SIETCH_REVISION" \
-            --arg jar_digest "$SIETCH_JAR_DIGEST" --arg jar_version "$SIETCH_JAR_VERSION" '
+            --arg jar_digest "$SIETCH_JAR_DIGEST" --arg jar_version "$SIETCH_JAR_VERSION" \
+            --slurpfile capabilities "$CAPABILITIES" '
               if .schema != 1 or .components.choam.package != "Formula/choam.rb" then
                 error("Unsupported Darkmesh release manifest")
               else
@@ -175,7 +185,8 @@ jobs:
                   | .artifactBytes = $bytes | .artifactSha256 = $digest
                   | .embeddedSietchCommit = $sietch
                   | .embeddedSietchArtifact = {version: $jar_version, sha256: $jar_digest}
-                  | .catalogFormats = null | .availableCapabilities = null
+                  | .catalogFormats = $capabilities[0].catalogFormats
+                  | .availableCapabilities = $capabilities[0].availableCapabilities
                 )
               end
             ' darkmesh-release-manifest.json > darkmesh-release-manifest.json.tmp
