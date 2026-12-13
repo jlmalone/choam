@@ -20,6 +20,9 @@ internal class DirectoryMoveManifest private constructor(
             source: Path, exclusions: List<String> = emptyList(), maxEntries: Int = Int.MAX_VALUE,
             check: () -> Unit = {},
         ): DirectoryMoveManifest {
+            if (isMoveCleanupStagedPath(source)) {
+                throw IOException("MOVE recovery directories require explicit staged-source restoration.")
+            }
             val excluded = DirectoryMoveExclusions(exclusions)
             val root = Files.readAttributes(source, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
             val rootKey = root.fileKey()

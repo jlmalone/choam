@@ -357,6 +357,9 @@ internal class MoveCleanupJournal(
         queueEntryId: String? = null,
         reverifyDestination: () -> Boolean,
     ): CleanupResult {
+        if (isMoveCleanupStagedPath(Path.of(guard.sourcePath))) {
+            return CleanupResult(VerifyResult(false, "MOVE recovery files require explicit staged-source restoration."), null)
+        }
         val destination = if (destinationPath.endsWith("/")) {
             destinationPath + Path.of(guard.sourcePath).fileName
         } else destinationPath
@@ -430,6 +433,9 @@ internal class MoveCleanupJournal(
         val fileKey = fingerprint.fileKey ?: return VerifyResult(false, "Missing cleanup source identity")
         val source = Path.of(guard.sourcePath).toAbsolutePath()
         if (source != source.normalize()) return VerifyResult(false, "Cleanup requires a normalized source path")
+        if (isMoveCleanupStagedPath(source)) {
+            return VerifyResult(false, "MOVE recovery files require explicit staged-source restoration.")
+        }
         val sourceParentKey = moveSourceParentKey(source)
             ?: return VerifyResult(false, "Could not establish cleanup parent identity. Source retained.")
         try {
@@ -495,8 +501,13 @@ internal fun moveHostsOverlap(source: MachineProfile, destination: MachineProfil
         (source.hostname.isNotBlank() && source.hostname.trimEnd('.').equals(destination.hostname.trimEnd('.'), ignoreCase = true)) ||
         (source.tailscaleIp?.isNotBlank() == true && source.tailscaleIp == destination.tailscaleIp)
 
+private const val MOVE_CLEANUP_STAGE_PREFIX = ".choam-move-"
+
+internal fun isMoveCleanupStagedPath(path: Path): Boolean =
+    path.toAbsolutePath().normalize().any { it.toString().startsWith(MOVE_CLEANUP_STAGE_PREFIX) }
+
 internal fun moveCleanupStage(source: Path, attemptId: String): Path =
-    source.toAbsolutePath().normalize().parent.resolve(".choam-move-$attemptId").resolve("source")
+    source.toAbsolutePath().normalize().parent.resolve("$MOVE_CLEANUP_STAGE_PREFIX$attemptId").resolve("source")
 
 internal fun moveSourceParentKey(source: Path): String? {
     val parent = source.toAbsolutePath().normalize().parent ?: return null
