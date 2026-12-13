@@ -7,6 +7,7 @@ import com.fasterxml.jackson.core.StreamReadConstraints
 import com.fasterxml.jackson.core.StreamReadFeature
 import vision.salient.sietch.core.PublishedObservationRows
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
@@ -20,8 +21,10 @@ internal interface CatalogObservation : AutoCloseable {
     fun locations(afterPath: String? = null, completedRows: Int = 0): Sequence<SharedLocation>
 }
 
-internal fun openCatalogObservation(path: Path): CatalogObservation =
-    PublishedObservationRows.open(path)?.let(::IndexedCatalogObservation) ?: CatalogObservationStage.open(path)
+internal fun openCatalogObservation(path: Path, check: () -> Unit = {}): CatalogObservation {
+    check()
+    return PublishedObservationRows.open(path)?.let(::IndexedCatalogObservation) ?: CatalogObservationStage.open(path, check)
+}
 
 private class IndexedCatalogObservation(private val rows: PublishedObservationRows) : CatalogObservation {
     override val originId = rows.summary.originId
@@ -88,7 +91,8 @@ internal class CatalogObservationStage private constructor(
                     .build()
             ).build()
 
-        fun open(observation: Path): CatalogObservationStage {
+        fun open(observation: Path, check: () -> Unit = {}): CatalogObservationStage {
+            check()
             val database = Files.createTempFile("choam-catalog-observation-", ".db")
             try {
                 val connection = DriverManager.getConnection("jdbc:sqlite:${database.toAbsolutePath()}")
@@ -107,9 +111,15 @@ internal class CatalogObservationStage private constructor(
                         )
                     }
                     connection.autoCommit = false
-                    return parserFactory.createParser(observation.toFile()).use { parser ->
-                        readObservation(database, connection, parser)
-                    }.also { connection.commit() }
+                    return Files.newInputStream(observation, NOFOLLOW_LINKS).use { input ->
+                        parserFactory.createParser(input).use { parser ->
+                            readObservation(database, connection, parser, check)
+                        }
+                    }.also {
+                        check()
+                        connection.commit()
+                        check()
+                    }
                 } catch (error: Exception) {
                     connection.close()
                     throw error
@@ -121,7 +131,7 @@ internal class CatalogObservationStage private constructor(
         }
 
         private fun readObservation(
-            database: Path, connection: Connection, parser: JsonParser,
+            database: Path, connection: Connection, parser: JsonParser, check: () -> Unit,
         ): CatalogObservationStage {
             require(parser.nextToken() == JsonToken.START_OBJECT) { "Invalid observation object" }
             var origin: String? = null
@@ -130,6 +140,7 @@ internal class CatalogObservationStage private constructor(
             var observedAt: String? = null
             var count: Int? = null
             while (parser.nextToken() == JsonToken.FIELD_NAME) {
+                check()
                 val field = parser.currentName()
                 parser.nextToken()
                 when (field) {
@@ -137,7 +148,7 @@ internal class CatalogObservationStage private constructor(
                     "rootId" -> root = parser.requiredString()
                     "revision" -> revision = parser.requiredLong()
                     "observedAt" -> observedAt = parser.requiredString()
-                    "files" -> count = stageLocations(connection, parser)
+                    "files" -> count = stageLocations(connection, parser, check)
                     else -> error("Unexpected observation field")
                 }
             }
@@ -150,11 +161,12 @@ internal class CatalogObservationStage private constructor(
             )
         }
 
-        private fun stageLocations(connection: Connection, parser: JsonParser): Int {
+        private fun stageLocations(connection: Connection, parser: JsonParser, check: () -> Unit): Int {
             require(parser.currentToken() == JsonToken.START_ARRAY) { "Invalid observation files" }
             var count = 0
             connection.prepareStatement("INSERT INTO locations VALUES (?, ?, ?, ?, ?)").use { statement ->
                 while (parser.nextToken() == JsonToken.START_OBJECT) {
+                    check()
                     require(++count <= MAX_ENTRIES) { "Observation entry limit exceeded" }
                     val location = readLocation(parser)
                     // UTF-16BE byte order matches the Kotlin string order used by published pages.

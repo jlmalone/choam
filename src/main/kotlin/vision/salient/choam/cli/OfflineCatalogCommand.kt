@@ -138,7 +138,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
             checkUuid(scope.rootId)
             val observationPath = enrollmentPath.parent.resolve(scope.rootId).resolve("observation.json")
             val observationIdentity = catalogObservationIdentity(observationPath)
-            openCatalogObservation(observationPath).use { local ->
+            openCatalogObservation(observationPath, ::checkPublishTime).use { local ->
                 val summary = ObservationSummary(local.originId, local.rootId, local.revision, local.observedAt, local.count)
                 publish(local, scope, observationPath, observationIdentity,
                     if (withdraw) null else readPublishedObservationValidation(observationPath, summary))
