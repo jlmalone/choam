@@ -733,7 +733,8 @@ private class PullCatalog : CliktCommand(name = "pull") {
                 }
                 var fetched = 0
                 var totalBytes = manifestBytes
-                for (page in manifest.pages.asSequence().drop(prepared).take(MAX_PAGES_PREPARED_PER_PULL)) {
+                val candidates = manifest.pages.asSequence().drop(prepared).take(MAX_PAGES_PREPARED_PER_PULL)
+                for ((offset, page) in candidates.withIndex()) {
                     checkPullTime()
                     val name = pageName(root, page.digest)
                     val path = stage.resolve(name)
@@ -741,6 +742,9 @@ private class PullCatalog : CliktCommand(name = "pull") {
                     val alreadyStaged = Files.isRegularFile(path, NOFOLLOW_LINKS) &&
                         Files.size(path) == page.bytes.toLong()
                     if (alreadyStaged) continue
+                    // Commit the cached prefix before starting network work that could consume
+                    // the rest of this cycle. Only fetch when there is no prefix to prepare.
+                    if (fetched == 0 && offset > 0) break
                     if (fetched >= 4 || totalBytes + page.bytes > MAX_SNAPSHOT_BYTES) break
                     val received = fetch("nice -n 19 /bin/cat \"\$HOME/.sietch/shared/$name\"", page.bytes)
                     val payload = received.decodeToString(throwOnInvalidSequence = true)
