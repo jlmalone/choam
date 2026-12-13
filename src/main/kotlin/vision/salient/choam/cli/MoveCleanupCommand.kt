@@ -191,8 +191,8 @@ class MoveCleanupCommand : CliktCommand(
             requireSourceAbsence()
             val reconciliation = MoveRegistryReconciler.reconcile(
                 registry,
-                sourceMachine, attempt.sourcePath, remote.name, attempt.destinationPath, fingerprint, unixFsCid
-            )
+                sourceMachine, attempt.sourcePath, remote.name, attempt.destinationPath, fingerprint, unixFsCid,
+            ) { moveCleanupSourceAbsent(source, attempt.id, attempt.sourceParentKey, attempt.stageParentKey) }
             val result = journal.recordRegistryResult(attempt.id, reconciliation)
             if (!result.passed) throw CliktError(result.detail)
             echo(result.detail)

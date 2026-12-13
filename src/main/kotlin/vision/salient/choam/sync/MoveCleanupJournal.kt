@@ -402,12 +402,13 @@ internal class MoveCleanupJournal(
         val removal = remove(guard, destinationMachine, destination, queueEntryId, sourceMachine, attempt.toString(), unixFsCid, reverifyDestination)
         val registryResult = if (removal.passed && sourceMachine != null) {
             val receipt = runCatching { findAttempt(attempt) }.getOrNull()
-            val result = if (receipt?.outcome == "REMOVAL_CONFIRMED" &&
+            fun sourceAbsent() = receipt?.outcome == "REMOVAL_CONFIRMED" &&
                 receipt.sourceParentKey != null && receipt.stageParentKey != null &&
                 moveCleanupSourceAbsent(Path.of(receipt.sourcePath), receipt.id, receipt.sourceParentKey, receipt.stageParentKey)
-            ) {
+            val result = if (sourceAbsent()) {
                 MoveRegistryReconciler.reconcile(
-                    registry, sourceMachine, guard.sourcePath, destinationMachine, destination, guard.fingerprint, unixFsCid
+                    registry, sourceMachine, guard.sourcePath, destinationMachine, destination, guard.fingerprint, unixFsCid,
+                    sourceAbsent = ::sourceAbsent,
                 )
             } else {
                 VerifyResult(false, "Could not reconfirm source absence before registry update.")

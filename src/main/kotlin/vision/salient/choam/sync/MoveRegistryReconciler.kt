@@ -104,6 +104,7 @@ internal object MoveRegistryReconciler {
         destinationPath: String,
         fingerprint: SourceFingerprint,
         unixFsCid: String? = null,
+        sourceAbsent: () -> Boolean = { Files.notExists(Path.of(sourcePath), NOFOLLOW_LINKS) },
     ): VerifyResult {
         if (sourceMachine == destinationMachine && sourcePath == destinationPath) {
             return VerifyResult(false, "Source and destination refer to the same registry location")
@@ -113,13 +114,12 @@ internal object MoveRegistryReconciler {
             ?: return VerifyResult(false, "Registry requires a verified SHA-256 digest")
         val sha256 = "sha256:$digest"
         val rawCid = RawCid.fromSha256(HexFormat.of().parseHex(digest))
-        val source = Path.of(sourcePath)
         val database = "jdbc:sqlite:${registry.toAbsolutePath().toUri()}?mode=rw"
         return try {
             DriverManager.getConnection(database).use { connection ->
                 connection.createStatement().use { it.execute("PRAGMA busy_timeout=5000") }
                 connection.autoCommit = false
-                if (!Files.notExists(source, NOFOLLOW_LINKS)) {
+                if (!sourceAbsent()) {
                     return VerifyResult(false, "Source absence could not be established")
                 }
 
@@ -166,9 +166,9 @@ internal object MoveRegistryReconciler {
                 check(removed == copied) { "Registry copy and cleanup row counts differ" }
                 val sourceRemains = hasLocation(connection, sourceMachine, sourcePath)
                 val destinationExists = copied > 0 || hasLocation(connection, destinationMachine, destinationPath)
-                if (!Files.notExists(source, NOFOLLOW_LINKS)) {
+                if (!sourceAbsent()) {
                     connection.rollback()
-                    return VerifyResult(false, "Source reappeared during registry reconciliation")
+                    return VerifyResult(false, "Source absence could not be reconfirmed during registry reconciliation")
                 }
                 connection.commit()
                 when {
