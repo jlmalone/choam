@@ -247,6 +247,15 @@ continuation so the same window is available after recovery.
 If a completed scan's publication is interrupted, maintenance tries publishing
 the installed catalog on that root's next turn before running another scan.
 
+For a root that needs a longer final live pass, set
+`extendedContinuationSeconds` above `continuationScanSeconds` and at most
+3600. It applies only when a deferred local root is first in the regular
+rotation. That cycle runs only that root's scan and publication. Other
+roots and peers keep their turns, and their normal time limits still apply.
+Set the Infrastructure Agent job timeout above the extended allowance plus
+`publishSeconds` plus 14 seconds, with room for scheduler startup. The
+entry and hash budgets still apply.
+
 Set `activationRetrySeconds` to allow a longer local-only retry for a fully
 prepared peer catalog. It must be between 34 and `totalSeconds`, and includes
 two seconds reserved for process exit. Ordinary peer pulls keep their

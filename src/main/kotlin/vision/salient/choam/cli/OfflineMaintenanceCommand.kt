@@ -36,6 +36,7 @@ private data class MaintenanceConfiguration(
     val publishSeconds: Long = 8,
     val continuationScanSeconds: Long? = null,
     val activationRetrySeconds: Long? = null,
+    val extendedContinuationSeconds: Long? = null,
 )
 
 @Serializable
@@ -101,10 +102,18 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 "Prepared catalog activation time must fit the maintenance cycle"
             }
         }
+        config.extendedContinuationSeconds?.let { extended ->
+            val regular = requireNotNull(config.continuationScanSeconds) {
+                "An extended continuation requires continuationScanSeconds"
+            }
+            require(extended in (regular + 1)..3_600) {
+                "An extended continuation must exceed continuationScanSeconds and be at most 3600 seconds"
+            }
+        }
     }
 
     private fun maintain(config: MaintenanceConfiguration, cursorPath: Path): CycleResult {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(config.totalSeconds)
+        val started = System.nanoTime()
         val choam = listOf(
             Path.of(System.getProperty("java.home"), "bin", "java").toString(),
             "-cp", System.getProperty("java.class.path"), "vision.salient.choam.MainKt", "offline-catalog",
@@ -123,22 +132,30 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 if (active != saved) writeMaintenanceState(continuationPath, Json.encodeToString(active))
             }
         }
+        val extended = config.extendedContinuationSeconds?.takeIf {
+            config.enrollmentPaths.getOrNull(start)?.let { it in continuations } == true
+        }
+        // Extended windows are for one local root. They do not increase the peer budget.
+        val cycleItems = if (extended == null) total else 1
+        val cycleSeconds = if (extended == null) config.totalSeconds
+            else extended + config.publishSeconds + SCAN_EXIT_ALLOWANCE_SECONDS + 2
+        val deadline = started + TimeUnit.SECONDS.toNanos(cycleSeconds)
         var failures = 0
-        var deferredItems = 0
+        var deferredItems = total - cycleItems
         var permissionRequired = false
         var remoteCompletionConfirmed = true
-        for (offset in 0 until total) {
+        for (offset in 0 until cycleItems) {
             val position = (start + offset) % total
             if (deadline - System.nanoTime() <= 0) {
-                echo("${total - offset} maintenance items deferred to a later cycle", err = true)
-                deferredItems += total - offset
+                echo("${cycleItems - offset} maintenance items deferred to a later cycle", err = true)
+                deferredItems += cycleItems - offset
                 break
             }
             val status = if (position < localCount) {
                 val enrollment = config.enrollmentPaths[position]
                 val continuing = config.continuationScanSeconds != null && enrollment in continuations
                 val scanStatus = if (enrollment in pendingPublications) 0 else {
-                    scanRoot(config, position, deadline, continuing, firstInCycle = offset == 0) { finished ->
+                    scanRoot(config, position, deadline, continuing, firstInCycle = offset == 0, extendedSeconds = extended) { finished ->
                         // Record the successful scan before clearing its continuation.
                         if (finished == 0) {
                             val updated = pendingPublications + enrollment
@@ -247,7 +264,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
 
     private fun scanRoot(
         config: MaintenanceConfiguration, position: Int, deadline: Long,
-        continuing: Boolean, firstInCycle: Boolean, scanFinished: (Int) -> Unit,
+        continuing: Boolean, firstInCycle: Boolean, extendedSeconds: Long?, scanFinished: (Int) -> Unit,
     ): Int? {
         val enrollment = config.enrollmentPaths[position]
         val scanDeadline = deadline - TimeUnit.SECONDS.toNanos(config.publishSeconds)
@@ -256,7 +273,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             echo("scan ${position + 1} deferred to preserve the publication budget", err = true)
             return CATALOG_DEFERRED_STATUS
         }
-        val scanLimit = if (continuing) requireNotNull(config.continuationScanSeconds) else config.scanSeconds
+        val scanLimit = extendedSeconds ?: if (continuing) requireNotNull(config.continuationScanSeconds) else config.scanSeconds
         val scanSeconds = minOf(scanLimit, scanAllowance - SCAN_EXIT_ALLOWANCE_SECONDS)
         if (continuing && !firstInCycle && scanSeconds < scanLimit) {
             // The cursor already rotates across all roots and peers. Preserve the
