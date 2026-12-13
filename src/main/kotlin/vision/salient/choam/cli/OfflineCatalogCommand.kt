@@ -119,8 +119,14 @@ private class PublishCatalog : CliktCommand(name = "publish") {
     private val enrollment by argument()
     private val index by argument()
     private val withdraw by option("--withdraw").flag()
+    private val maxSeconds by option("--max-seconds", help = "Time allowance for scheduled publication").long()
+    private var deadline: Long? = null
 
     override fun run() {
+        deadline = maxSeconds?.let {
+            require(it in 1..300)
+            System.nanoTime() + TimeUnit.SECONDS.toNanos(it)
+        }
         val enrollmentPath = Path.of(enrollment).toAbsolutePath()
         val scope = enrollmentJson.decodeFromString<SharedEnrollment>(readBounded(enrollmentPath))
         require(scope.format == 1)
@@ -141,6 +147,35 @@ private class PublishCatalog : CliktCommand(name = "publish") {
         }
     }
 
+    private fun checkPublishTime() {
+        if (deadline?.let { System.nanoTime() - it >= 0 } == true) {
+            throw CliktError("Catalog publication deferred at its time budget.", statusCode = CATALOG_DEFERRED_STATUS)
+        }
+    }
+
+    private fun installFirstLocalIndex(
+        indexPath: Path, directory: Path, manifest: PagedCatalog, digest: String, receipt: CatalogScanReceipt?,
+    ): Boolean {
+        if (deadline == null || !Files.notExists(indexPath, NOFOLLOW_LINKS)) return false
+        val stage = catalogPageStage(indexPath)
+        Files.createDirectories(stage)
+        require(Files.isDirectory(stage, NOFOLLOW_LINKS))
+        Files.setPosixFilePermissions(stage, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
+        val name = "${manifest.root}.local-seed.$digest.db"
+        val fallback = stage.resolve("${manifest.root}.local-seed-fallback")
+        if (Files.isRegularFile(fallback, NOFOLLOW_LINKS) && readBounded(fallback) == digest) return false
+        val seed = stage.resolve(name)
+        retireSupersededPreparation(stage, manifest.root, name, kind = "local-seed")
+        if (!prepareInitialCatalog(seed, directory, manifest, digest, receipt, ::checkPublishTime, peer = false)) {
+            throw CliktError("First local catalog index is still being staged.", statusCode = CATALOG_DEFERRED_STATUS)
+        }
+        checkPublishTime()
+        if (installInitialCatalog(indexPath, seed)) return true
+        writePublication(fallback, digest)
+        discardInitialCatalogStage(seed)
+        return false
+    }
+
     private fun publish(
         local: CatalogObservation, scope: SharedEnrollment, observationPath: Path,
         observationIdentity: String?, validation: PublishedObservationValidation?,
@@ -154,13 +189,15 @@ private class PublishCatalog : CliktCommand(name = "publish") {
             if (withdraw || observationIdentity == null || catalogObservationIdentity(observationPath) != observationIdentity) return
             writePublication(localReceipt, Json.encodeToString(LocalCatalogPublication.serializer(), LocalCatalogPublication(observationIdentity, digest)))
         }
-        fun publishFreshness(digest: String) {
-            val validatedAt = validation?.validatedAt ?: return
-            val receipt = CatalogScanReceipt(
+        fun scanReceipt(digest: String): CatalogScanReceipt? = validation?.let {
+            CatalogScanReceipt(
                 local.originId, local.rootId, local.revision, digest, local.observedAt,
-                validatedAt.toString(), validation.snapshotKind?.name,
+                it.validatedAt.toString(), it.snapshotKind?.name,
             )
-            recordCatalogFreshness(Path.of(index), receipt, validatedAt, peer = false)
+        }
+        fun publishFreshness(digest: String) {
+            val receipt = scanReceipt(digest) ?: return
+            recordCatalogFreshness(Path.of(index), receipt, requireNotNull(validation).validatedAt, peer = false)
             val scanPath = directory.resolve("${local.rootId}.scan")
             val content = Json.encodeToString(CatalogScanReceipt.serializer(), receipt)
             if (Files.notExists(scanPath) || Files.size(scanPath) != content.length.toLong() || readBounded(scanPath) != content) {
@@ -223,8 +260,13 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                         val replay = if (previousPages != null && active != null) {
                             readPublishedPagedDelta(directory, header, existingDigest, active)
                         } else null
-                        if (replay != null) activateDelta(localIndex, replay)
-                        else activateSnapshot(localIndex, header, existingDigest, locations, count)
+                        if (replay != null) {
+                            activateDelta(localIndex, replay)
+                        } else if (previousPages == null ||
+                            !installFirstLocalIndex(localIndex, directory, previousPages, existingDigest, scanReceipt(existingDigest))
+                        ) {
+                            activateSnapshot(localIndex, header, existingDigest, locations, count, deadline = deadline)
+                        }
                     }
                     publishFreshness(existingDigest)
                     val head = directory.resolve("${header.root}.head")
@@ -241,7 +283,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 val payload = snapshot?.let { Json.encodeToString(SharedCatalog.serializer(), it) }
                 val envelope = payload?.let { encodeEnvelope(1, it) }
                 if (snapshot == null || payload == null || envelope == null || envelope.toByteArray().size > MAX_SNAPSHOT_BYTES) {
-                    val paged = publishPages(directory, header, locations, count)
+                    val paged = publishPages(directory, header, locations, count, ::checkPublishTime)
                     val published = decodeEnvelope(paged)
                     val manifest = decodePagedCatalog(published)
                     val delta = previousPages?.let {
@@ -270,8 +312,8 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                         CatalogCursor(incremental.baseRevision, incremental.baseDigest, false)
                     ) {
                         activateDelta(localIndex, incremental)
-                    } else {
-                        activateSnapshot(localIndex, header, pagedDigest, locations, count)
+                    } else if (!installFirstLocalIndex(localIndex, directory, manifest, pagedDigest, scanReceipt(pagedDigest))) {
+                        activateSnapshot(localIndex, header, pagedDigest, locations, count, deadline = deadline)
                     }
                     publishFreshness(pagedDigest)
                     echo("Published paged catalog revision $revision")
@@ -708,6 +750,10 @@ private fun installInitialCatalog(indexPath: Path, seed: Path): Boolean {
 private fun abandonInitialCatalog(directory: Path, root: String, digest: String, seed: Path, marker: Path) {
     writePublication(directory.resolve("$root.seed-fallback"), digest)
     Files.deleteIfExists(marker)
+    discardInitialCatalogStage(seed)
+}
+
+private fun discardInitialCatalogStage(seed: Path) {
     Files.deleteIfExists(seed)
     Files.deleteIfExists(seed.resolveSibling("${seed.fileName}-journal"))
     Files.deleteIfExists(seed.resolveSibling("${seed.fileName}-wal"))
@@ -716,7 +762,7 @@ private fun abandonInitialCatalog(directory: Path, root: String, digest: String,
 
 private fun prepareInitialCatalog(
     path: Path, directory: Path, manifest: PagedCatalog, manifestDigest: String,
-    receipt: CatalogScanReceipt?, checkTime: () -> Unit,
+    receipt: CatalogScanReceipt?, checkTime: () -> Unit, peer: Boolean = true,
 ): Boolean {
     checkTime()
     require(Files.notExists(path, NOFOLLOW_LINKS) || Files.isRegularFile(path, NOFOLLOW_LINKS) &&
@@ -758,7 +804,7 @@ private fun prepareInitialCatalog(
             checkTime()
             val cached = directory.resolve(pageName(manifest.root, page.digest))
             if (Files.notExists(cached, NOFOLLOW_LINKS)) break
-            val entries = readVerifiedPage(cached, page, discardInvalid = true)
+            val entries = readVerifiedPage(cached, page, discardInvalid = peer)
             db.prepareStatement("INSERT INTO offline_locations VALUES (?,?,?,?,?,?)").use { statement ->
                 for (entry in entries) {
                     validateLocation(entry)
@@ -791,7 +837,7 @@ private fun prepareInitialCatalog(
         ) {
             val time = runCatching { Instant.parse(receipt.validatedAt) }.getOrNull()
             if (time != null && time > Instant.EPOCH && !time.isAfter(Instant.now())) {
-                recordCatalogFreshness(db, receipt, time, peer = true)
+                recordCatalogFreshness(db, receipt, time, peer)
             }
         }
         db.createStatement().use { it.execute("DROP TABLE initial_catalog_progress") }
@@ -1004,12 +1050,13 @@ private fun legacyCatalog(header: SharedCatalog, locations: Sequence<SharedLocat
 
 private fun publishPages(
     directory: Path, snapshot: SharedCatalog, locations: Sequence<SharedLocation>, count: Int,
+    checkTime: () -> Unit,
 ): String {
     val manifest = try {
-        packCatalogPages(directory, snapshot, locations, count, stableBoundaries = true)
+        packCatalogPages(directory, snapshot, locations, count, stableBoundaries = true, checkTime = checkTime)
     } catch (_: CatalogPageBudgetExceeded) {
         // Preserve the capacity of the fixed-boundary layout for dense catalogs.
-        packCatalogPages(directory, snapshot, locations, count, stableBoundaries = false)
+        packCatalogPages(directory, snapshot, locations, count, stableBoundaries = false, checkTime = checkTime)
     }
     return encodeEnvelope(PAGED_CATALOG_FORMAT, Json.encodeToString(PagedCatalog.serializer(), manifest))
 }
@@ -1018,10 +1065,12 @@ private class CatalogPageBudgetExceeded : IllegalArgumentException("Catalog exce
 
 private fun packCatalogPages(
     directory: Path, snapshot: SharedCatalog, locations: Sequence<SharedLocation>, count: Int, stableBoundaries: Boolean,
+    checkTime: () -> Unit,
 ): PagedCatalog {
     val pages = mutableListOf<CatalogPageRef>()
     var bytes = 0L
     fun addPage(entries: List<SharedLocation>) {
+        checkTime()
         val payload = Json.encodeToString(pageSerializer, entries)
         val size = payload.toByteArray().size
         if (size <= MAX_CATALOG_PAGE_BYTES) {

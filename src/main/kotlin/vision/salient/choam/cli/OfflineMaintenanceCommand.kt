@@ -152,7 +152,9 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 if (scanStatus == 77) permissionRequired = true
                 if (scanStatus != 0) scanStatus else {
                     val published = stage(
-                        "publish ${position + 1}", choam + listOf("publish", enrollment, config.indexPath),
+                        "publish ${position + 1}", choam + listOf(
+                            "publish", "--max-seconds", maxOf(1, config.publishSeconds - 1).toString(), enrollment, config.indexPath,
+                        ),
                         config.publishSeconds, deadline,
                     )
                     if (published != null && published != CATALOG_DEFERRED_STATUS) {
