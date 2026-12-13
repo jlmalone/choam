@@ -6,11 +6,8 @@ import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.decodeFromStream
-import vision.salient.sietch.core.RootObservation
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
@@ -31,7 +28,7 @@ private val enrollmentJson = Json { ignoreUnknownKeys = true }
 private val sha256Pattern = Regex("[a-f0-9]{64}")
 
 @Serializable
-private data class SharedLocation(val path: String, val sha256: String, val size: Long, val verifiedAt: String)
+internal data class SharedLocation(val path: String, val sha256: String, val size: Long, val verifiedAt: String)
 
 @Serializable
 private data class SharedCatalog(
@@ -82,16 +79,17 @@ private class PublishCatalog : CliktCommand(name = "publish") {
     private val index by argument()
     private val withdraw by option("--withdraw").flag()
 
-    @OptIn(ExperimentalSerializationApi::class)
     override fun run() {
         val enrollmentPath = Path.of(enrollment).toAbsolutePath()
         val scope = enrollmentJson.decodeFromString<SharedEnrollment>(readBounded(enrollmentPath))
         require(scope.format == 1)
         checkUuid(scope.originId)
         checkUuid(scope.rootId)
-        val local = Files.newInputStream(enrollmentPath.parent.resolve(scope.rootId).resolve("observation.json")).use {
-            Json.decodeFromStream<RootObservation>(it)
-        }
+        val observationPath = enrollmentPath.parent.resolve(scope.rootId).resolve("observation.json")
+        CatalogObservationStage.open(observationPath).use { publish(it, scope) }
+    }
+
+    private fun publish(local: CatalogObservationStage, scope: SharedEnrollment) {
         require(local.originId == scope.originId && local.rootId == scope.rootId)
         val directory = Path.of(System.getProperty("user.home"), ".sietch", "shared")
         Files.createDirectories(directory)
@@ -120,32 +118,17 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     if (withdraw) Instant.now().toString() else local.observedAt, withdraw, emptyList(),
                 )
                 validate(header)
-                val files = when {
-                    withdraw -> emptyList()
-                    (1 until local.files.size).all { offset ->
-                        local.files[offset - 1].relativePath < local.files[offset].relativePath
-                    } -> local.files
-                    else -> local.files.sortedBy { it.relativePath }
-                }
-                val locations = sequence {
-                    var previousPath: String? = null
-                    for (file in files) {
-                        val location = SharedLocation(file.relativePath, file.sha256, file.size, file.verifiedAt)
-                        validateLocation(location)
-                        require(previousPath?.let { it < location.path } != false) { "Observation repeats a path" }
-                        previousPath = location.path
-                        yield(location)
-                    }
-                }
+                val count = if (withdraw) 0 else local.count
+                val locations = if (withdraw) emptySequence() else local.locations()
                 if (previous != null && previous.revision >= revision) {
                     val publishedLocations = previousPages?.let { pagedLocations(it, directory) }
                         ?: previous.locations.asSequence()
                     val publishedCount = previousPages?.count ?: previous.locations.size
-                    val matches = previous.copy(locations = emptyList()) == header && publishedCount == files.size &&
+                    val matches = previous.copy(locations = emptyList()) == header && publishedCount == count &&
                         publishedLocations.zip(locations).all { (published, observed) -> published == observed }
                     require(matches) { "Publication would overwrite a current revision" }
                     val existingDigest = requireNotNull(publishedEnvelope).digest
-                    activateSnapshot(Path.of(index), header, existingDigest, locations, files.size)
+                    activateSnapshot(Path.of(index), header, existingDigest, locations, count)
                     val head = directory.resolve("${header.root}.head")
                     val expected = "$revision $existingDigest"
                     if (Files.notExists(head) || Files.size(head) != expected.length.toLong() ||
@@ -156,17 +139,17 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     echo("Catalog unchanged at revision $revision")
                     return
                 }
-                val snapshot = legacyCatalog(header, locations, files.size)
+                val snapshot = legacyCatalog(header, locations, count)
                 val payload = snapshot?.let { Json.encodeToString(SharedCatalog.serializer(), it) }
                 val envelope = payload?.let { encodeEnvelope(1, it) }
                 if (snapshot == null || payload == null || envelope == null || envelope.toByteArray().size > MAX_SNAPSHOT_BYTES) {
-                    val paged = publishPages(directory, header, locations, files.size)
+                    val paged = publishPages(directory, header, locations, count)
                     writePublication(path, paged)
                     val pagedDigest = decodeEnvelope(paged).digest
                     writePublication(directory.resolve("${header.root}.head"), "$revision $pagedDigest")
                     pruneDeltas(directory, header.root, revision)
                     prunePublishedPages(directory, header.root, publishedEnvelope, decodeEnvelope(paged))
-                    activateSnapshot(Path.of(index), header, pagedDigest, locations, files.size)
+                    activateSnapshot(Path.of(index), header, pagedDigest, locations, count)
                     echo("Published paged catalog revision $revision")
                     return
                 }
@@ -503,7 +486,7 @@ private fun validate(catalog: SharedCatalog) {
     }
 }
 
-private fun validateLocation(file: SharedLocation) {
+internal fun validateLocation(file: SharedLocation) {
     require(isShareablePath(file.path))
     require(file.size >= 0 && file.sha256.matches(sha256Pattern))
     Instant.parse(file.verifiedAt)
