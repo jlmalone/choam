@@ -27,7 +27,8 @@ internal class ReclaimPlanCommand : CliktCommand(
 
     private enum class ReviewOrder {
         VERIFIED_INDEPENDENT_DESTINATION, VERIFIED_DESTINATION, TRANSFER_AND_VERIFY_FIRST, DESTINATION_CAPACITY_UNKNOWN,
-        INSUFFICIENT_REPORTED_CAPACITY, CONFLICTS_REQUIRE_REVIEW, EVIDENCE_UNAVAILABLE,
+        INSUFFICIENT_REPORTED_CAPACITY, CONFLICTS_REQUIRE_REVIEW, NO_RECLAIMABLE_ALLOCATION_EVIDENCE,
+        NO_ELIGIBLE_FILES, EVIDENCE_UNAVAILABLE,
     }
 
     @Serializable
@@ -85,7 +86,9 @@ internal class ReclaimPlanCommand : CliktCommand(
             }
             val freeAfter = plan.projectedAvailableDestinationBytes
             val review = when {
+                plan.eligibleFiles == 0 -> ReviewOrder.NO_ELIGIBLE_FILES
                 plan.conflictingDestinationFiles > 0 -> ReviewOrder.CONFLICTS_REQUIRE_REVIEW
+                plan.possibleReclaimableAllocationBytes == 0L -> ReviewOrder.NO_RECLAIMABLE_ALLOCATION_EVIDENCE
                 plan.minimumVerifiedIndependentCopiesPerFile == 1 -> ReviewOrder.VERIFIED_INDEPENDENT_DESTINATION
                 plan.verifiedDestinationFiles == plan.eligibleFiles -> ReviewOrder.VERIFIED_DESTINATION
                 freeAfter == null -> ReviewOrder.DESTINATION_CAPACITY_UNKNOWN
@@ -93,11 +96,16 @@ internal class ReclaimPlanCommand : CliktCommand(
                 else -> ReviewOrder.TRANSFER_AND_VERIFY_FIRST
             }
             val meetsTarget = targetBytes?.let { target -> plan.possibleReclaimableAllocationBytes?.let { it >= target } }
-            Proposal(name, review.name, plan, null, meetsTarget)
+            val reason = when (review) {
+                ReviewOrder.NO_ELIGIBLE_FILES -> "No source files are eligible for this proposal."
+                ReviewOrder.NO_RECLAIMABLE_ALLOCATION_EVIDENCE -> "The inspected source files provide no candidate allocation to reclaim."
+                else -> null
+            }
+            Proposal(name, review.name, plan, reason, meetsTarget)
         }.sortedWith(compareBy<Proposal> { ReviewOrder.valueOf(it.reviewOrder).ordinal }
             .thenByDescending { it.plan?.possibleReclaimableAllocationBytes ?: -1L }
             .thenBy { it.repository })
-        echo(Json.encodeToString(Report.serializer(), Report(1, started.toString(), Instant.now().toString(), targetBytes, proposals)))
+        echo(Json.encodeToString(Report.serializer(), Report(2, started.toString(), Instant.now().toString(), targetBytes, proposals)))
     }
 
     private fun normalizedRoot(value: String): Path? = runCatching { Path.of(value) }.getOrNull()

@@ -185,7 +185,7 @@ internal object RepositoryMovePlan {
                 null -> "PHYSICAL_DEVICE_UNVERIFIED"
             },
             filesWithVerifiedIndependentDestination = independentDestination?.let { if (it) verifiedFiles else 0 },
-            minimumVerifiedIndependentCopiesPerFile = independentDestination?.let {
+            minimumVerifiedIndependentCopiesPerFile = independentDestination?.takeIf { manifest.files.isNotEmpty() }?.let {
                 if (it && verifiedFiles == manifest.files.size) 1 else 0
             },
             catalogCopies = catalogCopies,

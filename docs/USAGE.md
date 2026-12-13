@@ -97,6 +97,9 @@ order proposals in each group. Allocation candidates exclude files with
 retained hard links or unknown link counts. Snapshots and shared extents can
 reduce the space actually freed. Candidate byte counts are per repository
 and must not be added across overlapping proposals.
+Schema 2 reclamation reports give empty source selections and zero
+candidate allocation their own review outcomes. An empty selection
+has no minimum independently verified copy count.
 
 The MOVE report includes observation times, route, excluded entry
 counts and examples. An excluded subtree counts as one entry. A failed source
