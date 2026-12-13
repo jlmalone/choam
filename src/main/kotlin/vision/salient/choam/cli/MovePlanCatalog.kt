@@ -3,6 +3,7 @@ package vision.salient.choam.cli
 import com.github.ajalt.clikt.core.CliktError
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import org.sqlite.ProgressHandler
 import vision.salient.choam.sync.SourceFingerprint
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -42,15 +43,16 @@ internal class MovePlanCatalog private constructor(
                     it.execute("PRAGMA busy_timeout=500")
                 }
                 db.autoCommit = false
+                ProgressHandler.setHandler(db, 1_000, object : ProgressHandler() {
+                    override fun progress(): Int = if (System.nanoTime() - end >= 0) 1 else 0
+                })
+                // Query the public catalog relation. Its backing layout is owned by the publisher.
                 db.prepareStatement("""
-                    SELECT l.origin, l.root, l.size, l.verified_at, r.withdrawn
-                    FROM (
-                        SELECT origin, root, size, verified_at
-                        FROM offline_locations INDEXED BY offline_locations_content
-                        WHERE sha256=?
-                        LIMIT 257
-                    ) AS l
-                    LEFT JOIN offline_roots AS r ON r.origin=l.origin AND r.root=l.root
+                    SELECT l.origin, l.root, l.verified_at
+                    FROM offline_locations l
+                    JOIN offline_roots r ON r.origin=l.origin AND r.root=l.root AND r.withdrawn=0
+                    WHERE l.sha256=? AND l.size=?
+                    LIMIT 257
                 """.trimIndent()).use { query ->
                     for (file in files) {
                         val content = file.sha256?.let { Content(it, file.size) }
@@ -58,16 +60,14 @@ internal class MovePlanCatalog private constructor(
                             content == null || results.size >= 1_024 || end - System.nanoTime() <= 0
                         ) Match.INCOMPLETE else {
                             query.setString(1, content.sha256)
+                            query.setLong(2, content.size)
                             val found = query.executeQuery().use { rows ->
                                 var visited = 0
                                 var matched = false
                                 while (end - System.nanoTime() > 0 && rows.next()) {
                                     if (++visited > 256) break
-                                    val withdrawn = rows.getBoolean(5)
-                                    if (withdrawn || rows.wasNull() || rows.getLong(3) != content.size ||
-                                        (rows.getString(1) to rows.getString(2)) !in otherDeviceRoots
-                                    ) continue
-                                    val verified = runCatching { Instant.parse(rows.getString(4)) }.getOrNull()
+                                    if ((rows.getString(1) to rows.getString(2)) !in otherDeviceRoots) continue
+                                    val verified = runCatching { Instant.parse(rows.getString(3)) }.getOrNull()
                                     if (verified != null && verified <= now) {
                                         matched = true
                                         break
@@ -86,9 +86,12 @@ internal class MovePlanCatalog private constructor(
                     }
                 }
             }
-        } catch (_: SQLException) {
+        } catch (failure: SQLException) {
             // Database or schema availability cannot establish the absence of copies.
-            return CopyEvidence(0, 0, files.size)
+            if (failure.errorCode != 9 || System.nanoTime() - end < 0) return CopyEvidence(0, 0, files.size)
+            // An interrupted statement leaves earlier results from this read snapshot intact.
+            return CopyEvidence(counts[Match.FOUND.ordinal], counts[Match.NO_EVIDENCE.ordinal],
+                files.size - counts[Match.FOUND.ordinal] - counts[Match.NO_EVIDENCE.ordinal])
         }
         return CopyEvidence(counts[Match.FOUND.ordinal], counts[Match.NO_EVIDENCE.ordinal], counts[Match.INCOMPLETE.ordinal])
     }
