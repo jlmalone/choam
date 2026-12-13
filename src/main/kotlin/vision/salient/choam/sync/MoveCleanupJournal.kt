@@ -49,6 +49,38 @@ internal class MoveCleanupJournal(
             }
         }
 
+    data class RegistryWork(val cursor: Long, val attemptId: String, val outcome: String?, val sourcePath: String)
+
+    fun unresolvedRegistryWork(queueEntryId: String, before: Long?, limit: Int): List<RegistryWork> {
+        require(limit in 1..101)
+        if (Files.notExists(database, NOFOLLOW_LINKS)) return emptyList()
+        return readConnection().use { connection ->
+            if (!hasColumn(connection, "registry_source_machine")) return emptyList()
+            val unresolved = if (hasColumn(connection, "registry_reconciled_at")) {
+                "AND registry_reconciled_at IS NULL"
+            } else ""
+            val cursor = if (before != null) "AND rowid < ?" else ""
+            connection.prepareStatement("""
+                SELECT rowid, attempt_id, outcome, source_path
+                FROM move_cleanup_attempts
+                WHERE queue_entry_id = ? AND registry_source_machine IS NOT NULL
+                    $unresolved $cursor
+                ORDER BY rowid DESC LIMIT ?
+            """.trimIndent()).use { statement ->
+                statement.setString(1, queueEntryId)
+                if (before != null) statement.setLong(2, before)
+                statement.setInt(if (before == null) 2 else 3, limit)
+                statement.executeQuery().use { rows ->
+                    buildList {
+                        while (rows.next()) add(RegistryWork(
+                            rows.getLong(1), rows.getString(2), rows.getString(3), rows.getString(4)
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
     fun findAttempt(id: UUID): Attempt? {
         if (Files.notExists(database)) return null
         return readConnection().use { connection ->
@@ -118,6 +150,10 @@ internal class MoveCleanupJournal(
                         restored_file_key TEXT NOT NULL,
                         restored_at TEXT NOT NULL
                     )
+                """.trimIndent())
+                statement.executeUpdate("""
+                    CREATE INDEX IF NOT EXISTS idx_move_cleanup_queue_entry
+                    ON move_cleanup_attempts(queue_entry_id)
                 """.trimIndent())
             }
             for (column in listOf("registry_source_machine", "source_parent_key", "source_change_time", "registry_reconciled_at")) {

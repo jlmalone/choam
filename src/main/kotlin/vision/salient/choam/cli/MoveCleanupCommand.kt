@@ -3,6 +3,7 @@ package vision.salient.choam.cli
 import com.github.ajalt.clikt.core.CliktCommand
 import com.github.ajalt.clikt.core.CliktError
 import com.github.ajalt.clikt.parameters.arguments.argument
+import com.github.ajalt.clikt.parameters.arguments.optional
 import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
 import vision.salient.choam.dag.ConfigResolver
@@ -28,9 +29,11 @@ import java.util.UUID
 
 class MoveCleanupCommand : CliktCommand(
     name = "move-cleanup",
-    help = "Inspect one local MOVE cleanup attempt and the current source path."
+    help = "Inspect a local MOVE cleanup attempt or list unresolved registry work for a queue entry."
 ) {
-    private val attemptId by argument(help = "Cleanup attempt UUID from a MOVE diagnostic")
+    private val attemptId by argument(help = "Cleanup attempt UUID from a MOVE diagnostic").optional()
+    private val queueEntry by option("--queue-entry", help = "List receipts without recorded registry completion for this exact queue entry.")
+    private val before by option("--before", help = "Continuation cursor from the previous registry work page.")
     private val applyRegistry by option(
         "--apply-registry", help = "Recheck the destination and reconcile the exact unified registry location."
     ).flag()
@@ -40,15 +43,38 @@ class MoveCleanupCommand : CliktCommand(
 
     override fun run() {
         if (applyRegistry && restoreStaged) throw CliktError("Choose either registry replay or staged restoration.")
+        val journal = MoveCleanupJournal()
+        val entry = queueEntry
+        if (entry != null) {
+            if (entry.isBlank() || attemptId != null || applyRegistry || restoreStaged) {
+                throw CliktError("Supply one queue entry ID for read-only lookup.")
+            }
+            val cursor = before?.let {
+                it.toLongOrNull()?.takeIf { value -> value > 0 }
+                    ?: throw CliktError("Expected a positive continuation cursor.")
+            }
+            val rows = try {
+                journal.unresolvedRegistryWork(entry, cursor, 101)
+            } catch (_: SQLException) {
+                throw CliktError("Could not read the local MOVE cleanup journal.")
+            }
+            if (rows.isEmpty()) echo("No receipts without recorded registry completion for this queue entry.")
+            for (row in rows.take(100)) {
+                echo("${row.attemptId}  ${row.outcome ?: "PENDING"}  ${row.sourcePath}")
+            }
+            if (rows.size > 100) echo("Request the next page for this queue entry with --before ${rows[99].cursor}.")
+            return
+        }
+        if (before != null) throw CliktError("--before requires --queue-entry.")
+        val requestedId = attemptId ?: throw CliktError("Supply a cleanup attempt UUID or --queue-entry.")
         val id = try {
-            UUID.fromString(attemptId)
+            UUID.fromString(requestedId)
         } catch (_: IllegalArgumentException) {
             throw CliktError("Expected a cleanup attempt UUID.")
         }
-        if (!id.toString().equals(attemptId, ignoreCase = true)) {
+        if (!id.toString().equals(requestedId, ignoreCase = true)) {
             throw CliktError("Expected a cleanup attempt UUID.")
         }
-        val journal = MoveCleanupJournal()
         val attempt = try {
             journal.findAttempt(id)
         } catch (_: SQLException) {
