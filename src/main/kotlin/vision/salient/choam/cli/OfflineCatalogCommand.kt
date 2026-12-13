@@ -115,26 +115,38 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 }
                 val revision = if (withdraw) Math.addExact(maxOf(local.revision, previous?.revision ?: 0L), 1L)
                     else local.revision
-                val snapshot = SharedCatalog(
+                val header = SharedCatalog(
                     local.originId, local.rootId, revision,
-                    if (withdraw) Instant.now().toString() else local.observedAt, withdraw,
-                    if (withdraw) emptyList() else local.files.map {
-                        SharedLocation(it.relativePath, it.sha256, it.size, it.verifiedAt)
-                    }.sortedBy { it.path },
+                    if (withdraw) Instant.now().toString() else local.observedAt, withdraw, emptyList(),
                 )
-                validate(snapshot)
-                if (previous != null && previous.revision >= revision) {
-                    val matches = if (previousPages == null) previous == snapshot else {
-                        previous == snapshot.copy(locations = emptyList()) &&
-                            previousPages.count == snapshot.locations.size &&
-                            pagedLocations(previousPages, directory).withIndex().all { (offset, location) ->
-                                snapshot.locations[offset] == location
-                            }
+                validate(header)
+                val files = when {
+                    withdraw -> emptyList()
+                    (1 until local.files.size).all { offset ->
+                        local.files[offset - 1].relativePath < local.files[offset].relativePath
+                    } -> local.files
+                    else -> local.files.sortedBy { it.relativePath }
+                }
+                val locations = sequence {
+                    var previousPath: String? = null
+                    for (file in files) {
+                        val location = SharedLocation(file.relativePath, file.sha256, file.size, file.verifiedAt)
+                        validateLocation(location)
+                        require(previousPath?.let { it < location.path } != false) { "Observation repeats a path" }
+                        previousPath = location.path
+                        yield(location)
                     }
+                }
+                if (previous != null && previous.revision >= revision) {
+                    val publishedLocations = previousPages?.let { pagedLocations(it, directory) }
+                        ?: previous.locations.asSequence()
+                    val publishedCount = previousPages?.count ?: previous.locations.size
+                    val matches = previous.copy(locations = emptyList()) == header && publishedCount == files.size &&
+                        publishedLocations.zip(locations).all { (published, observed) -> published == observed }
                     require(matches) { "Publication would overwrite a current revision" }
                     val existingDigest = requireNotNull(publishedEnvelope).digest
-                    activateSnapshot(Path.of(index), snapshot, existingDigest)
-                    val head = directory.resolve("${snapshot.root}.head")
+                    activateSnapshot(Path.of(index), header, existingDigest, locations, files.size)
+                    val head = directory.resolve("${header.root}.head")
                     val expected = "$revision $existingDigest"
                     if (Files.notExists(head) || Files.size(head) != expected.length.toLong() ||
                         readBounded(head) != expected
@@ -144,20 +156,17 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     echo("Catalog unchanged at revision $revision")
                     return
                 }
-                // Each row contains at least its 64-byte digest. Skip creating a legacy
-                // string when even that lower bound exceeds the exchange limit.
-                val payload = if (snapshot.locations.size <= MAX_SNAPSHOT_BYTES / 64) {
-                    Json.encodeToString(SharedCatalog.serializer(), snapshot)
-                } else null
+                val snapshot = legacyCatalog(header, locations, files.size)
+                val payload = snapshot?.let { Json.encodeToString(SharedCatalog.serializer(), it) }
                 val envelope = payload?.let { encodeEnvelope(1, it) }
-                if (payload == null || envelope == null || envelope.toByteArray().size > MAX_SNAPSHOT_BYTES) {
-                    val paged = publishPages(directory, snapshot)
+                if (snapshot == null || payload == null || envelope == null || envelope.toByteArray().size > MAX_SNAPSHOT_BYTES) {
+                    val paged = publishPages(directory, header, locations, files.size)
                     writePublication(path, paged)
                     val pagedDigest = decodeEnvelope(paged).digest
-                    writePublication(directory.resolve("${snapshot.root}.head"), "$revision $pagedDigest")
-                    pruneDeltas(directory, snapshot.root, revision)
-                    prunePublishedPages(directory, snapshot.root, publishedEnvelope, decodeEnvelope(paged))
-                    activateSnapshot(Path.of(index), snapshot, pagedDigest)
+                    writePublication(directory.resolve("${header.root}.head"), "$revision $pagedDigest")
+                    pruneDeltas(directory, header.root, revision)
+                    prunePublishedPages(directory, header.root, publishedEnvelope, decodeEnvelope(paged))
+                    activateSnapshot(Path.of(index), header, pagedDigest, locations, files.size)
                     echo("Published paged catalog revision $revision")
                     return
                 }
@@ -405,7 +414,21 @@ private fun pagedLocations(manifest: PagedCatalog, directory: Path): Sequence<Sh
     }
 }
 
-private fun publishPages(directory: Path, snapshot: SharedCatalog): String {
+private fun legacyCatalog(header: SharedCatalog, locations: Sequence<SharedLocation>, count: Int): SharedCatalog? {
+    if (count > MAX_SNAPSHOT_BYTES / 64) return null
+    val entries = mutableListOf<SharedLocation>()
+    var remaining = MAX_SNAPSHOT_BYTES
+    for (location in locations) {
+        remaining -= Json.encodeToString(SharedLocation.serializer(), location).toByteArray().size + 1
+        if (remaining <= 0) return null
+        entries.add(location)
+    }
+    return header.copy(locations = entries)
+}
+
+private fun publishPages(
+    directory: Path, snapshot: SharedCatalog, locations: Sequence<SharedLocation>, count: Int,
+): String {
     val pages = mutableListOf<CatalogPageRef>()
     var bytes = 0L
     fun addPage(entries: List<SharedLocation>) {
@@ -427,10 +450,10 @@ private fun publishPages(directory: Path, snapshot: SharedCatalog): String {
             addPage(entries.subList(midpoint, entries.size))
         }
     }
-    snapshot.locations.asSequence().chunked(512).forEach(::addPage)
+    locations.chunked(512).forEach(::addPage)
     val manifest = PagedCatalog(
         snapshot.origin, snapshot.root, snapshot.revision, snapshot.observedAt,
-        snapshot.locations.size, pages,
+        count, pages,
     )
     validatePagedCatalog(manifest)
     return encodeEnvelope(PAGED_CATALOG_FORMAT, Json.encodeToString(PagedCatalog.serializer(), manifest))
