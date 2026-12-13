@@ -423,8 +423,12 @@ class QueueProcessor(
         observeReceipt(receiptAdmitted, entry, TransferReceiptState.ACTIVE)
 
         // ── PRE-FLIGHT SAFETY CHECK ──
+        val manifestPairs = directoryMove?.let { manifest ->
+            val destination = ManifestWriter.resolveRemoteDirPath(srcFile, entry.destinationPath)
+            manifest.files.keys.map { relative -> srcFile.resolve(relative) to "$destination/$relative" }
+        }
         val preflightOutcome = SendPreflight.checkRemoteFiles(
-            listOf(entry.sourcePath), entry.destinationPath, remoteMachine, route
+            listOf(entry.sourcePath), entry.destinationPath, remoteMachine, route, manifestPairs
         )
 
         when (preflightOutcome) {
@@ -573,7 +577,12 @@ class QueueProcessor(
 
         val dirTotalFiles: Int
         val dirTotalBytes: Long
-        if (isDir) {
+        if (directoryMove != null) {
+            val identicalPaths = resolvedPreflight.identicalFiles.map { it.localPath }.toSet()
+            val pendingFiles = directoryMove.files.filterKeys { srcFile.resolve(it).absolutePath !in identicalPaths }
+            dirTotalFiles = pendingFiles.size.coerceAtLeast(1)
+            dirTotalBytes = pendingFiles.values.sumOf { it.size }
+        } else if (isDir) {
             var count = 0
             var bytes = 0L
             srcFile.walkTopDown().filter { it.isFile && it.name != MANIFEST_FILENAME }.forEach {

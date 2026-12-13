@@ -25,6 +25,9 @@ internal class DirectoryMoveManifest private constructor(
             val directories = mutableMapOf<Path, BasicFileAttributes>()
             Files.walkFileTree(source, object : SimpleFileVisitor<Path>() {
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (dir != source && isExcludedFromTree(dir.fileName.toString())) {
+                        return FileVisitResult.SKIP_SUBTREE
+                    }
                     if (Files.getFileStore(dir) != filesystem) {
                         throw IOException("MOVE source contains a nested filesystem")
                     }
