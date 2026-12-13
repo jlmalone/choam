@@ -35,11 +35,12 @@ internal class OfflineReconcileCommand : CliktCommand(
         val queueEntryId: String?, val verificationRecordedAt: String,
         val cleanupRecordedAt: String?, val registryReconciledAt: String?,
         val identityEvidence: String,
+        val catalogContentVerifiedAt: String?, val catalogContentVerificationOrder: String?,
     )
 
     @Serializable
     private data class Report(
-        val schema: Int = 2, val origin: String, val root: String,
+        val schema: Int, val origin: String, val root: String,
         val catalogRevision: Long?, val catalogObservedAt: String?,
         val scanned: Int, val cursor: Long, val more: Boolean, val findings: List<Finding>,
     )
@@ -52,6 +53,9 @@ internal class OfflineReconcileCommand : CliktCommand(
     )
 
     private data class CatalogRoot(val revision: Long, val observedAt: String, val withdrawn: Boolean)
+    private data class CatalogComparison(
+        val evidence: String, val verifiedAt: String? = null, val verificationOrder: String? = null,
+    )
 
     override fun run() {
         require(after >= 0 && limit in 1..100) { "Invalid journal page bounds" }
@@ -73,14 +77,16 @@ internal class OfflineReconcileCommand : CliktCommand(
                     val position = destination?.takeIf { it.isAbsolute && it.normalize() == it && it.startsWith(scope) && it != scope }
                         ?.let(scope::relativize) ?: return@mapNotNull null
                     val relative = position.joinToString("/")
+                    val comparison = compare(db, catalog, row, relative, now)
                     Finding(
-                        row.id, relative, row.outcome ?: "PENDING", compare(db, catalog, row, relative, now),
+                        row.id, relative, row.outcome ?: "PENDING", comparison.evidence,
                         row.queueEntryId, row.authorizedAt, row.finishedAt, row.registryReconciledAt,
                         if (row.destinationOrigin != null) "RECORDED_ORIGIN_BINDING" else "REQUESTED_MACHINE_MAPPING",
+                        comparison.verifiedAt, comparison.verificationOrder,
                     )
                 }
                 echo(Json.encodeToString(Report.serializer(), Report(
-                    origin = origin, root = root,
+                    schema = 3, origin = origin, root = root,
                     catalogRevision = catalog?.revision, catalogObservedAt = catalog?.observedAt,
                     scanned = minOf(rows.size, limit), cursor = rows.take(limit).lastOrNull()?.number ?: after,
                     more = rows.size > limit, findings = findings,
@@ -144,25 +150,32 @@ internal class OfflineReconcileCommand : CliktCommand(
             }
         }
 
-    private fun compare(db: Connection, catalog: CatalogRoot?, row: Row, relative: String, now: Instant): String {
-        if (catalog == null) return "CATALOG_ROOT_UNKNOWN"
-        if (catalog.withdrawn) return "CATALOG_ROOT_WITHDRAWN"
+    private fun compare(db: Connection, catalog: CatalogRoot?, row: Row, relative: String, now: Instant): CatalogComparison {
+        if (catalog == null) return CatalogComparison("CATALOG_ROOT_UNKNOWN")
+        if (catalog.withdrawn) return CatalogComparison("CATALOG_ROOT_WITHDRAWN")
         val verified = runCatching { Instant.parse(row.authorizedAt) }.getOrNull()
         val observed = runCatching { Instant.parse(catalog.observedAt) }.getOrNull()
         if (verified == null || observed == null || verified > now || observed > now || observed == verified) {
-            return "OBSERVATION_ORDER_UNKNOWN"
+            return CatalogComparison("OBSERVATION_ORDER_UNKNOWN")
         }
-        if (observed < verified) return "CATALOG_PRECEDES_VERIFICATION_RECORD"
-        return db.prepareStatement("SELECT sha256, size FROM offline_locations WHERE origin=? AND root=? AND path=?").use {
+        if (observed < verified) return CatalogComparison("CATALOG_PRECEDES_VERIFICATION_RECORD")
+        return db.prepareStatement("SELECT sha256, size, verified_at FROM offline_locations WHERE origin=? AND root=? AND path=?").use {
             it.setString(1, origin)
             it.setString(2, root)
             it.setString(3, relative)
-            it.executeQuery().use { rows ->
-                when {
-                    !rows.next() -> "MISSING_FROM_PUBLISHED_CATALOG"
-                    rows.getString(1) == row.sha256 && rows.getLong(2) == row.size -> "MATCHES_PUBLISHED_CATALOG"
-                    else -> "DIFFERS_FROM_PUBLISHED_CATALOG"
+            it.executeQuery().use result@{ rows ->
+                if (!rows.next()) return@result CatalogComparison("MISSING_FROM_PUBLISHED_CATALOG")
+                val contentTimestamp = rows.getString(3)
+                val contentVerified = runCatching { Instant.parse(contentTimestamp) }.getOrNull()
+                val order = when {
+                    contentVerified == null || contentVerified > observed || contentVerified == verified -> "UNKNOWN"
+                    contentVerified < verified -> "BEFORE_MOVE_VERIFICATION_RECORD"
+                    else -> "AFTER_MOVE_VERIFICATION_RECORD"
                 }
+                val evidence = if (rows.getString(1) == row.sha256 && rows.getLong(2) == row.size) {
+                    "MATCHES_PUBLISHED_CATALOG"
+                } else "DIFFERS_FROM_PUBLISHED_CATALOG"
+                CatalogComparison(evidence, contentTimestamp, order)
             }
         }
     }
