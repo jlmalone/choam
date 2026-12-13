@@ -7,11 +7,31 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
+import java.sql.SQLException
 import java.util.HexFormat
 
 /** Reconcile only registry identities established by the verified whole-file digest. */
 internal object MoveRegistryReconciler {
     private val digestFormat = Regex("[0-9a-f]{64}")
+
+    fun verifySourceLocations(
+        registry: Path, sourceMachine: String, sourcePath: String, fingerprint: SourceFingerprint,
+    ): VerifyResult {
+        val digest = fingerprint.sha256?.takeIf(digestFormat::matches)
+            ?: return VerifyResult(false, "Registry requires a verified SHA-256 digest")
+        val rawCid = RawCid.fromSha256(HexFormat.of().parseHex(digest))
+        val database = "jdbc:sqlite:${registry.toAbsolutePath().toUri()}?mode=ro"
+        return try {
+            DriverManager.getConnection(database).use { connection ->
+                connection.createStatement().use { it.execute("PRAGMA busy_timeout=5000") }
+                if (hasConflictingLocation(connection, sourceMachine, sourcePath, "sha256:$digest", rawCid, fingerprint.size)) {
+                    VerifyResult(false, "Source registry location has unproven content identity")
+                } else VerifyResult(true, "Source registry locations agree with the guarded fingerprint")
+            }
+        } catch (_: SQLException) {
+            VerifyResult(false, "Source registry locations could not be checked")
+        }
+    }
 
     /** Record a freshly verified destination even if source cleanup later fails. */
     fun observeDestination(
@@ -100,20 +120,9 @@ internal object MoveRegistryReconciler {
                 }
 
                 // A different CID or a conflicting size must be reconciled independently.
-                val destinationConflict = connection.prepareStatement("""
-                    SELECT 1 FROM content_locations
-                    WHERE machine_name = ? AND file_path = ?
-                      AND (cid NOT IN (?, ?) OR (file_size IS NOT NULL AND file_size <> ?))
-                    LIMIT 1
-                """.trimIndent()).use { statement ->
-                    statement.setString(1, destinationMachine)
-                    statement.setString(2, destinationPath)
-                    statement.setString(3, sha256)
-                    statement.setString(4, rawCid)
-                    statement.setLong(5, fingerprint.size)
-                    statement.executeQuery().use { it.next() }
+                if (hasConflictingLocation(connection, destinationMachine, destinationPath, sha256, rawCid, fingerprint.size)) {
+                    return VerifyResult(false, "Destination registry location has conflicting evidence")
                 }
-                if (destinationConflict) return VerifyResult(false, "Destination registry location has conflicting evidence")
 
                 val syncColumn = syncColumn(connection)
                 val copied = connection.prepareStatement("""
@@ -166,6 +175,22 @@ internal object MoveRegistryReconciler {
         } catch (_: Exception) {
             VerifyResult(false, "Unified registry reconciliation could not be recorded")
         }
+    }
+
+    private fun hasConflictingLocation(
+        connection: Connection, machine: String, path: String, sha256: String, rawCid: String, size: Long,
+    ): Boolean = connection.prepareStatement("""
+        SELECT 1 FROM content_locations
+        WHERE machine_name = ? AND file_path = ?
+          AND (cid NOT IN (?, ?) OR (file_size IS NOT NULL AND file_size <> ?))
+        LIMIT 1
+    """.trimIndent()).use { statement ->
+        statement.setString(1, machine)
+        statement.setString(2, path)
+        statement.setString(3, sha256)
+        statement.setString(4, rawCid)
+        statement.setLong(5, size)
+        statement.executeQuery().use { it.next() }
     }
 
     private fun hasLocation(connection: Connection, machine: String, path: String): Boolean =

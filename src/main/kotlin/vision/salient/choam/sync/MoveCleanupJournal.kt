@@ -342,6 +342,17 @@ internal class MoveCleanupJournal(
                 observed,
             )
         }
+        if (sourceMachine != null) {
+            val sourceLocations = MoveRegistryReconciler.verifySourceLocations(
+                registry, sourceMachine, guard.sourcePath, guard.fingerprint
+            )
+            if (!sourceLocations.passed) {
+                return CleanupResult(
+                    VerifyResult(false, "Source retained pending registry reconciliation."),
+                    sourceLocations,
+                )
+            }
+        }
         val attempt = UUID.randomUUID().toString()
         val removal = remove(guard, destinationMachine, destination, queueEntryId, sourceMachine, attempt)
         val registryResult = if (removal.passed && sourceMachine != null) {
