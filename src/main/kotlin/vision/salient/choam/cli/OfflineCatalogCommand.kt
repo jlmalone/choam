@@ -292,6 +292,8 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                         } else {
                             activateSnapshot(localIndex, header, existingDigest, locations, count, deadline = deadline)
                         }
+                    } else {
+                        reapRetiredCatalogRows(localIndex, header.origin, header.root)
                     }
                     publishFreshness(existingDigest)
                     val head = directory.resolve("${header.root}.head")
@@ -531,6 +533,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
     ): Boolean {
         val response = bytes.decodeToString(throwOnInvalidSequence = true)
         if (response == "unchanged" && current != null) {
+            reapRetiredCatalogRows(localIndex, expectedOrigin, expectedRoot)
             echo("Local index unchanged at revision ${current.revision}, received $receivedBytes bytes")
             return false
         }
@@ -547,6 +550,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
             val manifest = decodePagedCatalog(envelope)
             require(manifest.origin == expectedOrigin && manifest.root == expectedRoot) { "Manifest outside enrolled scope" }
             if (current != null && current.revision == manifest.revision && current.digest == envelope.digest) {
+                reapRetiredCatalogRows(localIndex, expectedOrigin, expectedRoot)
                 echo("Local index unchanged at revision ${current.revision}")
                 return false
             }
@@ -1435,19 +1439,24 @@ private fun activateVerifiedPages(
 ) {
     if (Files.isRegularFile(indexPath, NOFOLLOW_LINKS) &&
         readCursor(indexPath, manifest.origin, manifest.root) == null &&
-        activateNewCatalogRoot(indexPath, manifest, digest, preparedIndex, deadline, checkTime, beforeCommit)
+        activateCatalogInBatches(indexPath, manifest, digest, preparedIndex, null, deadline, checkTime, beforeCommit)
     ) return
-    val comparisonBase = comparePreparedCatalog(indexPath, preparedIndex, manifest, digest, deadline, checkTime)
+    val comparison = comparePreparedCatalog(indexPath, preparedIndex, manifest, digest, deadline, checkTime)
+    if (comparison != null && comparison.large &&
+        activateCatalogInBatches(indexPath, manifest, digest, preparedIndex, comparison.base, deadline, checkTime, beforeCommit)
+    ) return
     activateSnapshot(indexPath, manifest.header(), digest,
         expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size,
-        deadline = deadline, comparisonBase = comparisonBase, beforeCommit = beforeCommit)
+        deadline = deadline, comparisonBase = comparison?.base, beforeCommit = beforeCommit)
 }
 
 private data class PendingRootRows(val revision: Long, val digest: String, val after: String, val rows: Int)
 
-private fun activateNewCatalogRoot(
+private fun generationSlot(root: String, digest: String) = "generation/$root/$digest"
+
+private fun activateCatalogInBatches(
     indexPath: Path, manifest: PagedCatalog, digest: String, preparedIndex: Path,
-    deadline: Long?, checkTime: () -> Unit, beforeCommit: (Connection) -> Unit,
+    base: CatalogCursor?, deadline: Long?, checkTime: () -> Unit, beforeCommit: (Connection) -> Unit,
 ): Boolean {
     checkTime()
     DriverManager.getConnection("jdbc:sqlite:${indexPath.toAbsolutePath().toUri()}?mode=rw").use { db ->
@@ -1468,14 +1477,15 @@ private fun activateNewCatalogRoot(
                 if (deadline != null) ProgressHandler.setHandler(db, 1_000, object : ProgressHandler() {
                     override fun progress(): Int = if (System.nanoTime() - deadline >= 0) 1 else 0
                 })
-                if (cursor(db, manifest.origin, manifest.root) != null ||
-                    !hasCompletePreparedRows(db, manifest, digest, attached = true)
-                ) {
+                val current = cursor(db, manifest.origin, manifest.root)
+                if (current != base || !hasCompletePreparedRows(db, manifest, digest, attached = true)) {
                     if (deadline != null) ProgressHandler.clearHandler(db)
                     db.createStatement().use { it.execute("ROLLBACK") }
+                    if (base != null && current != base) throw catalogPullDeferred()
                     return false
                 }
-                val done = stageNewCatalogRoot(db, manifest, digest, beforeCommit)
+                if (base != null) enableCatalogGenerations(db)
+                val done = stageCatalogRoot(db, manifest, digest, replacing = base != null, beforeCommit = beforeCommit)
                 checkTime()
                 db.createStatement().use { it.execute("COMMIT") }
                 if (done) return true
@@ -1491,12 +1501,12 @@ private fun activateNewCatalogRoot(
         }
     }
     throw CliktError(
-        "New catalog root is still being indexed. It remains unpublished.", statusCode = CATALOG_DEFERRED_STATUS,
+        "Catalog root is still being indexed. The new revision remains unpublished.", statusCode = CATALOG_DEFERRED_STATUS,
     )
 }
 
-private fun stageNewCatalogRoot(
-    db: Connection, manifest: PagedCatalog, digest: String, beforeCommit: (Connection) -> Unit,
+private fun stageCatalogRoot(
+    db: Connection, manifest: PagedCatalog, digest: String, replacing: Boolean, beforeCommit: (Connection) -> Unit,
 ): Boolean {
     db.createStatement().use {
         it.execute("""
@@ -1508,11 +1518,25 @@ private fun stageNewCatalogRoot(
     }
     val pending = readPendingRoot(db, manifest.origin, manifest.root)
     requireCompatiblePendingRoot(pending, manifest.revision, digest)
+    val storage = locationStorage(db)
+    val activeSlot = storageRoot(db, storage, manifest.origin, manifest.root)
+    val targetSlot = if (replacing) generationSlot(manifest.root, digest) else manifest.root
+    if (replacing) {
+        check(activeSlot != targetSlot)
+        if (retireCatalogBatch(db, manifest.origin, manifest.root)) return false
+        if (pending != null && pending.digest != digest) {
+            val obsolete = generationSlot(manifest.root, pending.digest)
+            check(obsolete != activeSlot)
+            recordRetiredCatalogSlot(db, manifest.origin, manifest.root, obsolete)
+            savePendingRoot(db, manifest.header(), digest, "", -1)
+            return false
+        }
+    }
     val previous = pending?.takeIf { it.digest == digest && it.rows >= 0 }
     if (previous == null) {
         // Rows without a published root are invisible to catalog readers. A superseded
         // upload discards only that root's unpublished rows, in bounded batches.
-        val removed = purgePendingRootBatch(db, manifest.origin, manifest.root)
+        val removed = purgePendingRootBatch(db, manifest.origin, targetSlot)
         if (removed != 0) {
             // Mark the staged rows as invalid before cleanup can be interrupted or superseded.
             savePendingRoot(db, manifest.header(), digest, "", -1)
@@ -1532,11 +1556,11 @@ private fun stageNewCatalogRoot(
         }
     }
     val inserted = if (last == null) 0 else db.prepareStatement("""
-        INSERT INTO offline_locations(origin,root,path,sha256,size,verified_at)
+        INSERT INTO $storage(origin,root,path,sha256,size,verified_at)
         SELECT ?,?,path,sha256,size,verified_at FROM prepared.incoming_locations WHERE path>? AND path<=?
     """.trimIndent()).use {
         it.setString(1, manifest.origin)
-        it.setString(2, manifest.root)
+        it.setString(2, targetSlot)
         it.setString(3, after)
         it.setString(4, last)
         it.executeUpdate()
@@ -1548,7 +1572,8 @@ private fun stageNewCatalogRoot(
         savePendingRoot(db, manifest.header(), digest, last, total)
         return false
     }
-    writeActiveCatalogRoot(db, manifest.header(), digest)
+    if (replacing) selectCatalogGeneration(db, manifest.origin, manifest.root, targetSlot, activeSlot)
+    writeActiveCatalogRoot(db, manifest.header(), digest, clearPending = true)
     beforeCommit(db)
     return true
 }
@@ -1574,10 +1599,11 @@ private fun requireCompatiblePendingRoot(pending: PendingRootRows?, revision: Lo
     }
 }
 
-private fun purgePendingRootBatch(db: Connection, origin: String, root: String): Int =
-    db.prepareStatement("""
-        DELETE FROM offline_locations WHERE origin=? AND root=? AND path IN (
-            SELECT path FROM offline_locations WHERE origin=? AND root=? ORDER BY path LIMIT 512
+private fun purgePendingRootBatch(db: Connection, origin: String, root: String): Int {
+    val storage = locationStorage(db)
+    return db.prepareStatement("""
+        DELETE FROM $storage WHERE origin=? AND root=? AND path IN (
+            SELECT path FROM $storage WHERE origin=? AND root=? ORDER BY path LIMIT 512
         )
     """.trimIndent()).use {
         it.setString(1, origin)
@@ -1586,6 +1612,7 @@ private fun purgePendingRootBatch(db: Connection, origin: String, root: String):
         it.setString(4, root)
         it.executeUpdate()
     }
+}
 
 private fun savePendingRoot(
     db: Connection, snapshot: SharedCatalog, digest: String, after: String, rows: Int,
@@ -1601,10 +1628,12 @@ private fun savePendingRoot(
     }
 }
 
+private data class PreparedComparison(val base: CatalogCursor, val large: Boolean)
+
 private fun comparePreparedCatalog(
     indexPath: Path, preparedIndex: Path, manifest: PagedCatalog, digest: String,
     deadline: Long?, checkTime: () -> Unit,
-): CatalogCursor? {
+): PreparedComparison? {
     checkTime()
     val base = readCursor(indexPath, manifest.origin, manifest.root) ?: return null
     if (base.withdrawn || base.revision >= manifest.revision) return null
@@ -1662,7 +1691,10 @@ private fun comparePreparedCatalog(
             "Catalog comparison is still in progress. Active revision preserved.", statusCode = CATALOG_DEFERRED_STATUS,
         )
         checkTime()
-        base
+        val large = db.createStatement().use {
+            it.executeQuery("SELECT 1 FROM prepared_changes LIMIT 1 OFFSET 8192").use { row -> row.next() }
+        }
+        PreparedComparison(base, large)
     }
 }
 
@@ -1796,6 +1828,7 @@ private fun ensurePathSearchIndex(db: Connection) {
 }
 
 private fun ensureOfflineCatalogTables(db: Connection) {
+    val storage = locationStorage(db)
     db.createStatement().use {
         it.execute("""
             CREATE TABLE IF NOT EXISTS offline_roots (
@@ -1805,16 +1838,138 @@ private fun ensureOfflineCatalogTables(db: Connection) {
             )
         """.trimIndent())
         it.execute("""
-            CREATE TABLE IF NOT EXISTS offline_locations (
+            CREATE TABLE IF NOT EXISTS $storage (
                 origin TEXT NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
                 size INTEGER NOT NULL, verified_at TEXT NOT NULL, PRIMARY KEY(origin, root, path)
             )
         """.trimIndent())
-        it.execute("CREATE INDEX IF NOT EXISTS offline_locations_content ON offline_locations(sha256)")
+        it.execute("CREATE INDEX IF NOT EXISTS offline_locations_content ON $storage(sha256)")
     }
 }
 
-private fun writeActiveCatalogRoot(db: Connection, snapshot: SharedCatalog, digest: String) {
+private const val GENERATION_STORAGE = "offline_location_rows"
+
+private fun locationStorage(db: Connection): String = db.createStatement().use {
+    it.executeQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='$GENERATION_STORAGE'").use { rows ->
+        if (rows.next()) GENERATION_STORAGE else "offline_locations"
+    }
+}
+
+private fun storageRoot(db: Connection, storage: String, origin: String, root: String): String {
+    if (storage != GENERATION_STORAGE) return root
+    return db.prepareStatement("SELECT slot FROM offline_root_slots WHERE origin=? AND root=?").use {
+        it.setString(1, origin)
+        it.setString(2, root)
+        it.executeQuery().use { row -> if (row.next()) row.getString(1) else root }
+    }
+}
+
+private fun enableCatalogGenerations(db: Connection) {
+    if (locationStorage(db) == GENERATION_STORAGE) return
+    db.createStatement().use {
+        it.execute("ALTER TABLE offline_locations RENAME TO $GENERATION_STORAGE")
+        it.execute("ALTER TABLE offline_path_keys RENAME TO offline_path_key_rows")
+        it.execute("""
+            CREATE TABLE offline_root_slots (
+                origin TEXT NOT NULL, root TEXT NOT NULL, slot TEXT NOT NULL,
+                PRIMARY KEY(origin, root), UNIQUE(origin, slot)
+            )
+        """.trimIndent())
+        it.execute("""
+            CREATE TABLE offline_retired_root_slots (
+                origin TEXT NOT NULL, root TEXT NOT NULL, slot TEXT NOT NULL, PRIMARY KEY(origin, root)
+            )
+        """.trimIndent())
+        // Keep the original relation and column names for catalog and FTS readers.
+        it.execute("""
+            CREATE VIEW offline_locations AS
+            SELECT p.rowid AS rowid,p.origin,r.root,p.path,p.sha256,p.size,p.verified_at
+            FROM offline_roots r LEFT JOIN offline_root_slots s ON s.origin=r.origin AND s.root=r.root
+            JOIN $GENERATION_STORAGE p ON p.origin=r.origin AND p.root=coalesce(s.slot,r.root)
+        """.trimIndent())
+        it.execute("""
+            CREATE VIEW offline_path_keys AS
+            SELECT p.id,p.origin,
+                CASE WHEN selected.root IS NOT NULL THEN selected.root
+                     WHEN legacy.root IS NOT NULL AND replacement.root IS NULL THEN p.root
+                     ELSE 'inactive/' || p.root END AS root,
+                p.path
+            FROM offline_path_key_rows p
+            LEFT JOIN offline_root_slots selected ON selected.origin=p.origin AND selected.slot=p.root
+            LEFT JOIN offline_roots legacy ON legacy.origin=p.origin AND legacy.root=p.root
+            LEFT JOIN offline_root_slots replacement ON replacement.origin=p.origin AND replacement.root=p.root
+        """.trimIndent())
+    }
+}
+
+private fun selectCatalogGeneration(db: Connection, origin: String, root: String, slot: String, retired: String) {
+    recordRetiredCatalogSlot(db, origin, root, retired)
+    db.prepareStatement("INSERT OR REPLACE INTO offline_root_slots VALUES (?,?,?)").use {
+        it.setString(1, origin)
+        it.setString(2, root)
+        it.setString(3, slot)
+        it.executeUpdate()
+    }
+}
+
+private fun recordRetiredCatalogSlot(db: Connection, origin: String, root: String, retired: String) {
+    db.prepareStatement("INSERT INTO offline_retired_root_slots VALUES (?,?,?)").use {
+        it.setString(1, origin)
+        it.setString(2, root)
+        it.setString(3, retired)
+        it.executeUpdate()
+    }
+}
+
+/** Return true when this transaction removed a batch from an inactive slot. */
+private fun retireCatalogBatch(db: Connection, origin: String, root: String): Boolean {
+    val retired = db.prepareStatement("SELECT slot FROM offline_retired_root_slots WHERE origin=? AND root=?").use {
+        it.setString(1, origin)
+        it.setString(2, root)
+        it.executeQuery().use { row -> if (row.next()) row.getString(1) else null }
+    } ?: return false
+    check(retired != storageRoot(db, GENERATION_STORAGE, origin, root)) { "Cannot prune an active catalog slot" }
+    if (purgePendingRootBatch(db, origin, retired) != 0) return true
+    db.prepareStatement("DELETE FROM offline_retired_root_slots WHERE origin=? AND root=?").use {
+        it.setString(1, origin)
+        it.setString(2, root)
+        it.executeUpdate()
+    }
+    return false
+}
+
+private fun reapRetiredCatalogRows(path: Path, origin: String, root: String) {
+    try {
+        DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath().toUri()}?mode=rw").use { db ->
+            if (locationStorage(db) != GENERATION_STORAGE) return
+            db.createStatement().use {
+                it.execute("PRAGMA busy_timeout=0")
+                it.execute("BEGIN IMMEDIATE")
+            }
+            try {
+                if (!retireCatalogBatch(db, origin, root) && hasPendingRootTable(db)) {
+                    val current = cursor(db, origin, root)
+                    val pending = readPendingRoot(db, origin, root)
+                    if (current != null && pending != null && (current.withdrawn || current.revision >= pending.revision)) {
+                        val slot = generationSlot(root, pending.digest)
+                        check(slot != storageRoot(db, GENERATION_STORAGE, origin, root))
+                        if (purgePendingRootBatch(db, origin, slot) == 0) clearPendingRoot(db, origin, root)
+                    }
+                }
+                db.createStatement().use { it.execute("COMMIT") }
+            } catch (failure: Exception) {
+                runCatching { db.createStatement().use { it.execute("ROLLBACK") } }
+                    .exceptionOrNull()?.let(failure::addSuppressed)
+                throw failure
+            }
+        }
+    } catch (failure: SQLException) {
+        if (!failure.isIndexContention()) throw failure
+        // A later maintenance cycle can reclaim these inactive rows.
+    }
+}
+
+private fun writeActiveCatalogRoot(db: Connection, snapshot: SharedCatalog, digest: String, clearPending: Boolean = true) {
     db.prepareStatement("INSERT OR REPLACE INTO offline_roots VALUES (?,?,?,?,?,?,?)").use {
         it.setString(1, snapshot.origin)
         it.setString(2, snapshot.root)
@@ -1825,37 +1980,43 @@ private fun writeActiveCatalogRoot(db: Connection, snapshot: SharedCatalog, dige
         it.setInt(7, if (snapshot.withdrawn) 1 else 0)
         it.executeUpdate()
     }
-    if (hasPendingRootTable(db)) {
-        db.prepareStatement("DELETE FROM offline_pending_roots WHERE origin=? AND root=?").use {
-            it.setString(1, snapshot.origin)
-            it.setString(2, snapshot.root)
-            it.executeUpdate()
-        }
+    if (clearPending && hasPendingRootTable(db)) {
+        clearPendingRoot(db, snapshot.origin, snapshot.root)
+    }
+}
+
+private fun clearPendingRoot(db: Connection, origin: String, root: String) {
+    db.prepareStatement("DELETE FROM offline_pending_roots WHERE origin=? AND root=?").use {
+        it.setString(1, origin)
+        it.setString(2, root)
+        it.executeUpdate()
     }
 }
 
 private fun applyLocationChanges(db: Connection, delta: CatalogDelta): Int {
+    val storage = locationStorage(db)
+    val slot = storageRoot(db, storage, delta.origin, delta.root)
     var changed = 0
-    db.prepareStatement("DELETE FROM offline_locations WHERE origin=? AND root=? AND path=?").use {
+    db.prepareStatement("DELETE FROM $storage WHERE origin=? AND root=? AND path=?").use {
         for (path in delta.removed) {
             it.setString(1, delta.origin)
-            it.setString(2, delta.root)
+            it.setString(2, slot)
             it.setString(3, path)
             check(it.executeUpdate() == 1) { "Delta removes a missing location" }
             changed++
         }
     }
     db.prepareStatement("""
-        INSERT INTO offline_locations VALUES (?,?,?,?,?,?)
+        INSERT INTO $storage VALUES (?,?,?,?,?,?)
         ON CONFLICT(origin, root, path) DO UPDATE SET
         sha256=excluded.sha256, size=excluded.size, verified_at=excluded.verified_at
-        WHERE offline_locations.sha256 <> excluded.sha256
-           OR offline_locations.size <> excluded.size
-           OR offline_locations.verified_at <> excluded.verified_at
+        WHERE $storage.sha256 <> excluded.sha256
+           OR $storage.size <> excluded.size
+           OR $storage.verified_at <> excluded.verified_at
     """.trimIndent()).use {
         for (file in delta.changed) {
             it.setString(1, delta.origin)
-            it.setString(2, delta.root)
+            it.setString(2, slot)
             it.setString(3, file.path)
             it.setString(4, file.sha256)
             it.setLong(5, file.size)
@@ -1864,9 +2025,9 @@ private fun applyLocationChanges(db: Connection, delta: CatalogDelta): Int {
         }
     }
     if (delta.withdrawn) {
-        db.prepareStatement("SELECT 1 FROM offline_locations WHERE origin=? AND root=? LIMIT 1").use {
+        db.prepareStatement("SELECT 1 FROM $storage WHERE origin=? AND root=? LIMIT 1").use {
             it.setString(1, delta.origin)
-            it.setString(2, delta.root)
+            it.setString(2, slot)
             it.executeQuery().use { rows -> require(!rows.next()) { "Withdrawal left a location indexed" } }
         }
     }
@@ -1920,6 +2081,8 @@ private fun activateSnapshot(
                 override fun progress(): Int = if (expired()) 1 else 0
             })
             ensureOfflineCatalogTables(db)
+            val storage = locationStorage(db)
+            val slot = storageRoot(db, storage, snapshot.origin, snapshot.root)
             val current = cursor(db, snapshot.origin, snapshot.root)
             val alreadyActive = current != null && current.revision == snapshot.revision && current.digest == digest
             require(current == null || alreadyActive || snapshot.revision > current.revision && !current.withdrawn) {
@@ -2002,11 +2165,11 @@ private fun activateSnapshot(
             val removalFilter = if (comparisonBase != null) {
                 "path IN (SELECT path FROM prepared.prepared_changes WHERE removed=1)"
             } else {
-                "NOT EXISTS (SELECT 1 FROM incoming_locations WHERE incoming_locations.path=offline_locations.path)"
+                "NOT EXISTS (SELECT 1 FROM incoming_locations WHERE incoming_locations.path=$storage.path)"
             }
-            db.prepareStatement("DELETE FROM offline_locations WHERE origin=? AND root=? AND $removalFilter").use {
+            db.prepareStatement("DELETE FROM $storage WHERE origin=? AND root=? AND $removalFilter").use {
                 it.setString(1, snapshot.origin)
-                it.setString(2, snapshot.root)
+                it.setString(2, slot)
                 it.executeUpdate()
             }
             val upserts = if (comparisonBase != null) {
@@ -2019,19 +2182,19 @@ private fun activateSnapshot(
                 "SELECT ?, ?, path, sha256, size, verified_at FROM incoming_locations WHERE 1"
             }
             db.prepareStatement("""
-                INSERT INTO offline_locations(origin, root, path, sha256, size, verified_at)
+                INSERT INTO $storage(origin, root, path, sha256, size, verified_at)
                 $upserts
                 ON CONFLICT(origin, root, path) DO UPDATE SET
                     sha256=excluded.sha256, size=excluded.size, verified_at=excluded.verified_at
-                WHERE offline_locations.sha256 <> excluded.sha256
-                   OR offline_locations.size <> excluded.size
-                   OR offline_locations.verified_at <> excluded.verified_at
+                WHERE $storage.sha256 <> excluded.sha256
+                   OR $storage.size <> excluded.size
+                   OR $storage.verified_at <> excluded.verified_at
             """.trimIndent()).use {
                 it.setString(1, snapshot.origin)
-                it.setString(2, snapshot.root)
+                it.setString(2, slot)
                 it.executeUpdate()
             }
-            writeActiveCatalogRoot(db, snapshot, digest)
+            writeActiveCatalogRoot(db, snapshot, digest, clearPending = current == null)
             // For a new index, populate the search index in bulk after loading
             // the active rows. Existing indexes are maintained by their triggers.
             ensurePathSearchIndex(db)

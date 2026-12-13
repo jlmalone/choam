@@ -101,6 +101,20 @@ Schema 2 reclamation reports give empty source selections and zero
 candidate allocation their own review outcomes. An empty selection
 has no minimum independently verified copy count.
 
+### Large offline catalog replacements
+
+When a verified paged replacement changes more than 8,192 paths in a
+search-enabled index, CHOAM indexes it in batches of at most 512 rows.
+The published root and its scan receipt change together after staging
+finishes. Subsequent maintenance removes retired rows in the same
+bounded batches. The active revision remains searchable throughout
+staging and cleanup.
+
+This path upgrades the local SQLite schema. A writer that predates
+revision-based activation needs a separate compatible index. Preserve
+the existing index and rebuild a compatible copy from published
+catalogs if rolling back the writer.
+
 The MOVE report includes observation times, route, excluded entry
 counts and examples. An excluded subtree counts as one entry. A failed source
 or destination check returns a reason in its proposal. The ranked report never
