@@ -104,19 +104,38 @@ jobs:
       - name: Upload zip to homebrew-tap release
         env:
           GH_TOKEN: ${{ secrets.REPO_ACCESS_TOKEN }}
+          RELEASE_VERSION: ${{ steps.version.outputs.VERSION }}
+          RELEASE_DIGEST: ${{ steps.sha.outputs.SHA256 }}
         run: |
-          VERSION=${{ steps.version.outputs.VERSION }}
-          ZIP=choam/build/distributions/choam-${VERSION}.zip
-          TAG=choam-v${VERSION}
+          set -euo pipefail
+          repo=jlmalone/homebrew-tap
+          name="choam-${RELEASE_VERSION}.zip"
+          zip="choam/build/distributions/$name"
+          tag="choam-v${RELEASE_VERSION}"
+          endpoint="repos/$repo/releases/tags/$tag"
+          bytes=$(stat -c %s "$zip")
 
-          gh release create "$TAG" \
-            --repo jlmalone/homebrew-tap \
-            --title "CHOAM ${VERSION}" \
+          if ! gh release create "$tag" \
+            --repo "$repo" \
+            --title "CHOAM ${RELEASE_VERSION}" \
             --notes "Cross-machine file synchronization for large media repositories." \
-            "$ZIP" || \
-          gh release upload "$TAG" "$ZIP" \
-            --repo jlmalone/homebrew-tap \
-            --clobber
+            "$zip"; then
+            release=$(gh api "$endpoint")
+            if jq -e --arg name "$name" '[.assets[] | select(.name == $name)] | length == 0' <<< "$release" >/dev/null; then
+              if ! gh release upload "$tag" "$zip" --repo "$repo"; then
+                echo "Upload did not confirm success. Checking the release asset." >&2
+              fi
+            fi
+          fi
+
+          gh api "$endpoint" | jq -e --arg name "$name" --arg digest "sha256:$RELEASE_DIGEST" --argjson bytes "$bytes" '
+            [.assets[] | select(.name == $name)] as $matching
+            | if ($matching | length) == 1 and $matching[0].state == "uploaded"
+                and $matching[0].digest == $digest and $matching[0].size == $bytes then
+                true
+              else error("CHOAM release asset is missing or its identity differs. Existing assets are preserved.")
+              end
+          ' >/dev/null
 
       - name: Update Homebrew formula and release manifest
         env:
