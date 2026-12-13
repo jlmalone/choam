@@ -12,6 +12,52 @@ import java.util.UUID
 internal class MoveCleanupJournal(
     private val database: Path = Path.of(System.getProperty("user.home"), ".choam", "transfer_queue.db")
 ) {
+    data class Attempt(
+        val id: String,
+        val queueEntryId: String?,
+        val sourcePath: String,
+        val sourceFileKey: String,
+        val sourceSize: Long,
+        val sourceMtime: String,
+        val sourceSha256: String,
+        val destinationMachine: String,
+        val destinationPath: String,
+        val authorizedAt: String,
+        val outcome: String?,
+        val finishedAt: String?
+    )
+
+    private fun readConnection(): Connection =
+        DriverManager.getConnection("jdbc:sqlite:${database.toAbsolutePath().toUri()}?mode=ro")
+
+    fun findAttempt(id: UUID): Attempt? {
+        if (Files.notExists(database)) return null
+        return readConnection().use { connection ->
+            connection.createStatement().use { statement ->
+                statement.executeQuery(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'move_cleanup_attempts'"
+                ).use { if (!it.next()) return null }
+            }
+            connection.prepareStatement(
+                """
+                SELECT attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
+                       source_sha256, destination_machine, destination_path, authorized_at, outcome, finished_at
+                FROM move_cleanup_attempts WHERE attempt_id = ?
+                """.trimIndent()
+            ).use { statement ->
+                statement.setString(1, id.toString())
+                statement.executeQuery().use { rows ->
+                    if (!rows.next()) return null
+                    Attempt(
+                        rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4),
+                        rows.getLong(5), rows.getString(6), rows.getString(7), rows.getString(8),
+                        rows.getString(9), rows.getString(10), rows.getString(11), rows.getString(12)
+                    )
+                }
+            }
+        }
+    }
+
     private fun connection(): Connection {
         Files.createDirectories(database.parent)
         val connection = DriverManager.getConnection("jdbc:sqlite:${database.toAbsolutePath()}")
@@ -47,7 +93,7 @@ internal class MoveCleanupJournal(
 
     fun missingSourceDetail(queueEntryId: String): String? {
         return try {
-            DriverManager.getConnection("jdbc:sqlite:${database.toAbsolutePath()}").use { connection ->
+            readConnection().use { connection ->
                 connection.prepareStatement(
                     """
                     SELECT attempt_id, outcome FROM move_cleanup_attempts
@@ -59,9 +105,9 @@ internal class MoveCleanupJournal(
                         if (!rows.next()) return null
                         val attempt = rows.getString(1)
                         if (rows.getString(2) == "REMOVAL_CONFIRMED") {
-                            "Source absent after recorded removal. Reconcile MOVE attempt $attempt."
+                            "Source absent after recorded removal. Inspect with choam move-cleanup $attempt."
                         } else {
-                            "Source absent with unconfirmed removal. Reconcile MOVE attempt $attempt."
+                            "Source absent with unconfirmed removal. Inspect with choam move-cleanup $attempt."
                         }
                     }
                 }
@@ -125,7 +171,7 @@ internal class MoveCleanupJournal(
                 }
             }
         } catch (error: Exception) {
-            return VerifyResult(false, "Cleanup outcome could not be recorded. Reconcile attempt $attempt.")
+            return VerifyResult(false, "Cleanup outcome could not be recorded. Inspect with choam move-cleanup $attempt.")
         }
         return removal
     }

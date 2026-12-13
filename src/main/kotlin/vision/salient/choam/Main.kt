@@ -22,6 +22,7 @@ import vision.salient.choam.cli.FederationSummaryCommand
 import vision.salient.choam.cli.GlobalSearchCommand
 import vision.salient.choam.cli.InspectCommand
 import vision.salient.choam.cli.LockCommand
+import vision.salient.choam.cli.MoveCleanupCommand
 import vision.salient.choam.cli.MoveCommand
 import vision.salient.choam.cli.PullCommand
 import vision.salient.choam.cli.PushCommand
@@ -80,6 +81,7 @@ fun main(args: Array<String>) =
             FederationSummaryCommand(),
             DiffCommand(),
             MoveCommand(),
+            MoveCleanupCommand(),
             VerifyCommand(),
             PlanCommand(),
             RequestCopyCommand(),
