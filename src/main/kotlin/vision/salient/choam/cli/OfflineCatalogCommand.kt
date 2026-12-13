@@ -517,6 +517,14 @@ private class PullCatalog : CliktCommand(name = "pull") {
             ?.takeIf { it > Instant.EPOCH && !it.isAfter(Instant.now()) }
     }
 
+    private fun activateReceipt(receipt: CatalogScanReceipt?, revision: Long, digest: String): (Connection) -> Unit {
+        val matching = receipt?.takeIf { it.revision == revision && it.digest == digest }
+        val time = matching?.let(::peerReceiptTime)
+        return { db ->
+            if (matching != null && time != null) recordCatalogFreshness(db, matching, time, peer = true)
+        }
+    }
+
     private fun applyResponse(
         localIndex: Path, current: CatalogCursor?, bytes: ByteArray, receivedBytes: Int, receipt: CatalogScanReceipt?,
     ): Boolean {
@@ -529,9 +537,10 @@ private class PullCatalog : CliktCommand(name = "pull") {
         if (envelope.format == 2) {
             val delta = Json.decodeFromString<CatalogDelta>(envelope.payload)
             require(delta.origin == expectedOrigin && delta.root == expectedRoot) { "Delta outside enrolled scope" }
-            val rowsChanged = activateDelta(localIndex, delta, deadline)
+            val rowsChanged = activateDelta(localIndex, delta, deadline,
+                activateReceipt(receipt, delta.revision, delta.snapshotDigest))
             echo("Local index at revision ${delta.revision}, received $receivedBytes bytes, changed $rowsChanged locations")
-            return false
+            return true
         }
         if (envelope.format == PAGED_CATALOG_FORMAT) {
             val manifest = decodePagedCatalog(envelope)
@@ -548,9 +557,10 @@ private class PullCatalog : CliktCommand(name = "pull") {
         }
         val snapshot = decodeSnapshotEnvelope(envelope)
         require(snapshot.origin == expectedOrigin && snapshot.root == expectedRoot) { "Snapshot outside enrolled scope" }
-        activateSnapshot(localIndex, snapshot, envelope.digest, deadline = deadline)
+        activateSnapshot(localIndex, snapshot, envelope.digest, deadline = deadline,
+            beforeCommit = activateReceipt(receipt, snapshot.revision, envelope.digest))
         echo("Local index at revision ${snapshot.revision}, received $receivedBytes bytes (snapshot)")
-        return false
+        return true
     }
 
     private fun fetch(remote: String, limit: Int): ByteArray {
@@ -651,11 +661,8 @@ private class PullCatalog : CliktCommand(name = "pull") {
         marker: Path, receipt: CatalogScanReceipt?,
     ) {
         try {
-            val receiptTime = receipt?.takeIf { it.revision == manifest.revision && it.digest == digest }
-                ?.let(::peerReceiptTime)
-            activateVerifiedPages(indexPath, manifest, digest, preparedIndex, deadline, ::checkPullTime) { db ->
-                if (receipt != null && receiptTime != null) recordCatalogFreshness(db, receipt, receiptTime, peer = true)
-            }
+            activateVerifiedPages(indexPath, manifest, digest, preparedIndex, deadline, ::checkPullTime,
+                activateReceipt(receipt, manifest.revision, digest))
         } catch (failure: SQLException) {
             if (!failure.isIndexContention()) throw failure
             throw CliktError("Catalog index is busy. Verified pages retained.", statusCode = CATALOG_DEFERRED_STATUS)
@@ -1525,7 +1532,9 @@ private fun compareCatalogBatch(db: Connection, manifest: PagedCatalog, progress
     else CatalogComparison(progress.phase, lastPath)
 }
 
-private fun activateDelta(path: Path, delta: CatalogDelta, deadline: Long?): Int {
+private fun activateDelta(
+    path: Path, delta: CatalogDelta, deadline: Long?, beforeCommit: (Connection) -> Unit = {},
+): Int {
     validate(SharedCatalog(delta.origin, delta.root, delta.revision, delta.observedAt, delta.withdrawn, delta.changed))
     require(delta.baseRevision > 0 && delta.revision > delta.baseRevision &&
         delta.baseDigest.matches(sha256Pattern) && delta.snapshotDigest.matches(sha256Pattern))
@@ -1554,6 +1563,7 @@ private fun activateDelta(path: Path, delta: CatalogDelta, deadline: Long?): Int
                 applyLocationChanges(db, delta)
             }
             ensurePathSearchIndex(db)
+            beforeCommit(db)
             if (expired()) throw catalogPullDeferred()
             db.createStatement().use { it.execute("COMMIT") }
             changed
