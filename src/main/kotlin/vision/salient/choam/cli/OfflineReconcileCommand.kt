@@ -56,7 +56,7 @@ internal class OfflineReconcileCommand : CliktCommand(
         val catalogContentVerifiedAt: String?, val catalogContentVerificationOrder: String?,
         val expectedSize: Long, val localPathObservation: String?,
         val fleetObservationOrder: String?,
-        val registryTracked: Boolean,
+        val registryTracked: Boolean?,
         val catalogContentAge: EvidenceAge,
         val recommendedChecks: List<String>,
     )
@@ -81,7 +81,7 @@ internal class OfflineReconcileCommand : CliktCommand(
         val sha256: String, val size: Long, val outcome: String?, val finishedAt: String?,
         val queueEntryId: String?, val authorizedAt: String, val registryReconciledAt: String?,
         val destinationOrigin: String?,
-        val registryTracked: Boolean,
+        val registryTracked: Boolean?,
     )
 
     @Serializable
@@ -199,7 +199,7 @@ internal class OfflineReconcileCommand : CliktCommand(
     private fun recommendedChecks(finding: Finding): List<String> = buildList {
         val absenceRecorded = finding.cleanupOutcome in setOf("REMOVAL_CONFIRMED", "ABSENCE_RECONCILED")
         if (!absenceRecorded) add("INSPECT_SOURCE_CLEANUP_RECEIPT")
-        if (absenceRecorded && finding.registryTracked && finding.registryReconciledAt == null) {
+        if (absenceRecorded && finding.registryTracked == true && finding.registryReconciledAt == null) {
             add("INSPECT_REGISTRY_RECONCILIATION")
         }
         when (finding.catalogEvidence) {
@@ -279,7 +279,7 @@ internal class OfflineReconcileCommand : CliktCommand(
         }
         val registryEvidence = if ("registry_reconciled_at" in columns) "registry_reconciled_at" else "NULL"
         val destinationOrigin = if ("destination_origin" in columns) "destination_origin" else "NULL"
-        val registryAuthority = if ("registry_source_machine" in columns) "registry_source_machine IS NOT NULL" else "0"
+        val registryAuthority = if ("registry_source_machine" in columns) "registry_source_machine IS NOT NULL" else "NULL"
         db.prepareStatement("""
             SELECT rowid, attempt_id, destination_machine, destination_path, source_sha256, source_size,
                    outcome, finished_at, queue_entry_id, authorized_at, $registryEvidence, $destinationOrigin, $registryAuthority
@@ -293,7 +293,7 @@ internal class OfflineReconcileCommand : CliktCommand(
                         rows.getLong(1), rows.getString(2), rows.getString(3), rows.getString(4),
                         rows.getString(5), rows.getLong(6), rows.getString(7), rows.getString(8),
                         rows.getString(9), rows.getString(10), rows.getString(11),
-                        rows.getString(12), rows.getBoolean(13),
+                        rows.getString(12), rows.getBoolean(13).let { value -> if (rows.wasNull()) null else value },
                     ))
                 }
             }
