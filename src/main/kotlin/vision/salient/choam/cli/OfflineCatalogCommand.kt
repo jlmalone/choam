@@ -84,11 +84,12 @@ private class PublishCatalog : CliktCommand(name = "publish") {
             java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE,
         ).use { channel ->
             channel.lock().use {
-                val previous = if (Files.exists(path)) decodeSnapshot(readBounded(path)).first else null
+                val published = if (Files.exists(path)) decodeSnapshot(readBounded(path)) else null
+                val previous = published?.first
                 require(previous == null || previous.origin == local.originId)
                 if (previous?.withdrawn == true) {
                     require(withdraw) { "Withdrawn roots must be enrolled under a new root ID" }
-                    val (_, digest) = decodeSnapshot(readBounded(path))
+                    val digest = requireNotNull(published).second
                     activateSnapshot(Path.of(index), previous, digest)
                     writePublication(directory.resolve("${previous.root}.head"), "${previous.revision} $digest")
                     return
@@ -106,8 +107,16 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 val payload = Json.encodeToString(SharedCatalog.serializer(), snapshot)
                 if (previous != null && previous.revision >= revision) {
                     require(previous == snapshot) { "Publication would overwrite a current revision" }
-                    activateSnapshot(Path.of(index), snapshot, digest(payload))
-                    writePublication(directory.resolve("${snapshot.root}.head"), "$revision ${digest(payload)}")
+                    val existingDigest = requireNotNull(published).second
+                    activateSnapshot(Path.of(index), previous, existingDigest)
+                    val head = directory.resolve("${snapshot.root}.head")
+                    val expected = "$revision $existingDigest"
+                    if (Files.notExists(head) || Files.size(head) != expected.length.toLong() ||
+                        readBounded(head) != expected
+                    ) {
+                        writePublication(head, expected)
+                    }
+                    echo("Catalog unchanged at revision $revision")
                     return
                 }
                 val envelope = encodeEnvelope(1, payload)
