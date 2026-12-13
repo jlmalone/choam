@@ -246,6 +246,10 @@ prepared peer catalog. It must be between 34 and `totalSeconds`, and includes
 two seconds reserved for process exit. Ordinary peer pulls keep their
 34-second limit. When the longer window does not fit later in a cycle, the
 prepared work waits for the root's next turn.
+After a scheduled local-only attempt defers, the next pull rechecks
+the peer for a newer manifest or withdrawal. A manual
+`pull --prepared-only` can continue staged work through multiple
+offline attempts without opening an SSH connection.
 
 `choam offline-catalog reconcile <index> <origin> <root> <machine> <root-path>`
 compares local MOVE cleanup attempts with one explicitly mapped published

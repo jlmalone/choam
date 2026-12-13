@@ -483,6 +483,9 @@ private class PullCatalog : CliktCommand(name = "pull") {
     private val sshConfig by option("--ssh-config", help = "Private OpenSSH configuration for this exchange")
     private val maxSeconds by option("--max-seconds", help = "Time budget for a scheduled pull").long()
     private val preparedOnly by option("--prepared-only", help = "Retry a staged catalog locally without connecting to its peer").flag()
+    private val recheckPeerNextCycle by option(
+        "--recheck-peer-next-cycle", help = "After one local-only retry, permit the next maintenance cycle to recheck the peer",
+    ).flag()
     private var deadline: Long? = null
 
     private fun checkPullTime() {
@@ -495,6 +498,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
             System.nanoTime() + TimeUnit.SECONDS.toNanos(it)
         }
         require(peer.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.@-]*"))) { "Invalid SSH destination" }
+        require(!recheckPeerNextCycle || preparedOnly) { "Peer recheck scheduling requires --prepared-only" }
         checkUuid(expectedOrigin)
         checkUuid(expectedRoot)
         val localIndex = Path.of(index)
@@ -667,13 +671,15 @@ private class PullCatalog : CliktCommand(name = "pull") {
                     Files.deleteIfExists(marker)
                     return false
                 }
-                // A normal pull rechecks the peer after one local attempt. An explicitly
-                // offline cycle can keep advancing verified work while transport is unavailable.
-                if (!preparedOnly) Files.deleteIfExists(marker)
+                // Scheduled retries give the next cycle a chance to observe
+                // a new manifest or a withdrawal. Explicit offline retries
+                // can keep advancing verified work without transport.
+                val retainOnDeferral = preparedOnly && !recheckPeerNextCycle
+                if (!retainOnDeferral) Files.deleteIfExists(marker)
                 try {
                     activatePrepared(indexPath, manifest, envelope.digest, preparedIndex, marker, pending.scanReceipt)
                 } catch (failure: Exception) {
-                    if (preparedOnly && (failure !is CliktError || failure.statusCode != CATALOG_DEFERRED_STATUS)) {
+                    if (retainOnDeferral && (failure !is CliktError || failure.statusCode != CATALOG_DEFERRED_STATUS)) {
                         runCatching { Files.deleteIfExists(marker) }.exceptionOrNull()?.let(failure::addSuppressed)
                     }
                     throw failure

@@ -173,7 +173,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 val pullSeconds = minOf(pullLimit, TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime()))
                 val waitForRotation = preparedOnly && offset != 0 && pullSeconds < pullLimit
                 if (pullSeconds <= PEER_EXIT_ALLOWANCE_SECONDS || waitForRotation) CATALOG_DEFERRED_STATUS else {
-                    val localMode = if (preparedOnly) listOf("--prepared-only") else emptyList()
+                    val localMode = if (preparedOnly) listOf("--prepared-only", "--recheck-peer-next-cycle") else emptyList()
                     val pull = choam + listOf(
                         "pull", "--ssh-config", config.sshConfigPath,
                         "--max-seconds", (pullSeconds - PEER_EXIT_ALLOWANCE_SECONDS).toString(),
