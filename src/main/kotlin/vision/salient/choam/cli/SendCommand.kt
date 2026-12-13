@@ -62,6 +62,10 @@ class SendCommand : CliktCommand(
     private val priority by option("--priority", "-p", help = "Queue priority: low, normal, high (default: normal)")
 
     override fun run() {
+        if (queue && dryRun) {
+            echo("Choose either --queue to schedule the transfer or --dry-run to preview it.", err = true)
+            exitProcess(1)
+        }
         val config = try {
             ChoamConfigLoader.load()
         } catch (e: Exception) {
@@ -304,6 +308,26 @@ class SendCommand : CliktCommand(
         }
 
         val rsyncEngine = RsyncTransferEngine()
+        if (dryRun) {
+            var previewFailed = false
+            for (source in filesToSend) {
+                val preview = rsyncEngine.transfer(
+                    sourcePath = source, targetPath = destPath, targetMachine = remoteMachine, route = route,
+                    bandwidthLimitKBps = bwlimit, excludePatterns = listOf(MANIFEST_FILENAME),
+                    dryRun = true, appendSourceSlash = false, requireTrustedHost = move,
+                )
+                when (preview) {
+                    is vision.salient.choam.network.TransferResult.Failure -> {
+                        previewFailed = true
+                        echo("Preview failed for ${File(source).name}: ${preview.message}", err = true)
+                    }
+                    is vision.salient.choam.network.TransferResult.Success ->
+                        echo("Preview complete for ${File(source).name}")
+                }
+            }
+            if (previewFailed) exitProcess(1)
+            return
+        }
         val historyStore = SyncHistoryStore()
         val progressMonitor = ProgressMonitor()
         val startTime = Instant.now()
