@@ -1656,6 +1656,9 @@ private fun comparePreparedCatalog(
         db.autoCommit = false
         if (cursor(db, manifest.origin, manifest.root, attached = true) != base) throw catalogPullDeferred()
         if (!hasCompletePreparedRows(db, manifest, digest)) return@use null
+        // Resolve the exact active slot inside the same read snapshot as the cursor.
+        val storage = locationStorage(db, attached = true)
+        val slot = storageRoot(db, storage, manifest.origin, manifest.root, attached = true)
         val stored = db.prepareStatement("""
             SELECT phase, after_path FROM prepared_comparison
             WHERE id=1 AND base_revision=? AND base_digest=? AND target_digest=? AND phase<>'FULL_MERGE'
@@ -1673,7 +1676,7 @@ private fun comparePreparedCatalog(
             if (progress.phase == ComparisonPhase.READY) break
             // Keep completed batches when the remaining time cannot admit another one.
             if (deadline != null && System.nanoTime() - deadline >= 0) break
-            progress = compareCatalogBatch(db, manifest, progress)
+            progress = compareCatalogBatch(db, manifest.origin, storage, slot, progress)
         }
         db.prepareStatement("""
             INSERT OR REPLACE INTO prepared_comparison (id, base_revision, base_digest, target_digest, phase, after_path)
@@ -1698,23 +1701,25 @@ private fun comparePreparedCatalog(
     }
 }
 
-private fun compareCatalogBatch(db: Connection, manifest: PagedCatalog, progress: CatalogComparison): CatalogComparison {
+private fun compareCatalogBatch(
+    db: Connection, origin: String, storage: String, slot: String, progress: CatalogComparison,
+): CatalogComparison {
     val removing = progress.phase == ComparisonPhase.REMOVALS
     val query = if (removing) """
         SELECT a.path, p.path IS NULL
-        FROM active.offline_locations a LEFT JOIN incoming_locations p ON p.path=a.path
+        FROM active.$storage a LEFT JOIN incoming_locations p ON p.path=a.path
         WHERE a.origin=? AND a.root=? AND a.path>? ORDER BY a.path LIMIT 512
     """ else """
         SELECT p.path, a.path IS NULL OR a.sha256<>p.sha256 OR a.size<>p.size OR a.verified_at<>p.verified_at
-        FROM incoming_locations p LEFT JOIN active.offline_locations a
+        FROM incoming_locations p LEFT JOIN active.$storage a
           ON a.origin=? AND a.root=? AND a.path=p.path
         WHERE p.path>? ORDER BY p.path LIMIT 512
     """
     var lastPath = progress.after
     var rowsRead = 0
     db.prepareStatement(query).use { queryStatement ->
-        queryStatement.setString(1, manifest.origin)
-        queryStatement.setString(2, manifest.root)
+        queryStatement.setString(1, origin)
+        queryStatement.setString(2, slot)
         queryStatement.setString(3, lastPath)
         queryStatement.executeQuery().use { rows ->
             db.prepareStatement("INSERT INTO prepared_changes VALUES (?,?)").use { insert ->
@@ -1849,15 +1854,17 @@ private fun ensureOfflineCatalogTables(db: Connection) {
 
 private const val GENERATION_STORAGE = "offline_location_rows"
 
-private fun locationStorage(db: Connection): String = db.createStatement().use {
-    it.executeQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='$GENERATION_STORAGE'").use { rows ->
+private fun locationStorage(db: Connection, attached: Boolean = false): String = db.createStatement().use {
+    val schema = if (attached) "active" else "main"
+    it.executeQuery("SELECT 1 FROM $schema.sqlite_master WHERE type='table' AND name='$GENERATION_STORAGE'").use { rows ->
         if (rows.next()) GENERATION_STORAGE else "offline_locations"
     }
 }
 
-private fun storageRoot(db: Connection, storage: String, origin: String, root: String): String {
+private fun storageRoot(db: Connection, storage: String, origin: String, root: String, attached: Boolean = false): String {
     if (storage != GENERATION_STORAGE) return root
-    return db.prepareStatement("SELECT slot FROM offline_root_slots WHERE origin=? AND root=?").use {
+    val schema = if (attached) "active" else "main"
+    return db.prepareStatement("SELECT slot FROM $schema.offline_root_slots WHERE origin=? AND root=?").use {
         it.setString(1, origin)
         it.setString(2, root)
         it.executeQuery().use { row -> if (row.next()) row.getString(1) else root }
