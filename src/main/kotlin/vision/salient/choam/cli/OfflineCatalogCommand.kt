@@ -89,10 +89,10 @@ private class PublishCatalog : CliktCommand(name = "publish") {
         checkUuid(scope.originId)
         checkUuid(scope.rootId)
         val observationPath = enrollmentPath.parent.resolve(scope.rootId).resolve("observation.json")
-        CatalogObservationStage.open(observationPath).use { publish(it, scope) }
+        openCatalogObservation(observationPath).use { publish(it, scope) }
     }
 
-    private fun publish(local: CatalogObservationStage, scope: SharedEnrollment) {
+    private fun publish(local: CatalogObservation, scope: SharedEnrollment) {
         require(local.originId == scope.originId && local.rootId == scope.rootId)
         val directory = Path.of(System.getProperty("user.home"), ".sietch", "shared")
         Files.createDirectories(directory)

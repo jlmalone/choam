@@ -5,22 +5,49 @@ import com.fasterxml.jackson.core.JsonParser
 import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.core.StreamReadConstraints
 import com.fasterxml.jackson.core.StreamReadFeature
+import vision.salient.sietch.core.PublishedObservationRows
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
 
+internal interface CatalogObservation : AutoCloseable {
+    val originId: String
+    val rootId: String
+    val revision: Long
+    val observedAt: String
+    val count: Int
+    fun locations(): Sequence<SharedLocation>
+}
+
+internal fun openCatalogObservation(path: Path): CatalogObservation =
+    PublishedObservationRows.open(path)?.let(::IndexedCatalogObservation) ?: CatalogObservationStage.open(path)
+
+private class IndexedCatalogObservation(private val rows: PublishedObservationRows) : CatalogObservation {
+    override val originId = rows.summary.originId
+    override val rootId = rows.summary.rootId
+    override val revision = rows.summary.revision
+    override val observedAt = rows.summary.observedAt
+    override val count = rows.summary.fileCount
+
+    override fun locations(): Sequence<SharedLocation> = rows.files().map {
+        SharedLocation(it.relativePath, it.sha256, it.size, it.verifiedAt).also(::validateLocation)
+    }
+
+    override fun close() = rows.close()
+}
+
 /** An ephemeral sorted copy of the public fields from one complete local observation. */
 internal class CatalogObservationStage private constructor(
     private val database: Path,
     private val connection: Connection,
-    val originId: String,
-    val rootId: String,
-    val revision: Long,
-    val observedAt: String,
-    val count: Int,
-) : AutoCloseable {
-    fun locations(): Sequence<SharedLocation> = sequence {
+    override val originId: String,
+    override val rootId: String,
+    override val revision: Long,
+    override val observedAt: String,
+    override val count: Int,
+) : CatalogObservation {
+    override fun locations(): Sequence<SharedLocation> = sequence {
         var after = ByteArray(0)
         while (true) {
             val batch = connection.prepareStatement(

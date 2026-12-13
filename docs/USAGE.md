@@ -199,6 +199,9 @@ transaction applies each delta and its cursor together. Scan and exchange
 failures preserve the last committed observations.
 An incomplete paged pull saves verified pages and exits with status 75.
 Its revision becomes active only after all manifest pages verify.
+Publishing can read a matching committed Sietch row index directly. Older
+observations and observations without a matching row index still use the
+bounded local JSON ingestion path.
 
 Each cycle rotates its starting item across local scans and peer pulls.
 The cursor is stored beside the index under the maintenance lock. A local
