@@ -197,6 +197,8 @@ from the preceding revision when smaller than the snapshot. A receiver that
 misses a revision recovers from the latest scoped snapshot. The local SQLite
 transaction applies each delta and its cursor together. Scan and exchange
 failures preserve the last committed observations.
+An incomplete paged pull saves verified pages and exits with status 75.
+Its revision becomes active only after all manifest pages verify.
 
 Each cycle rotates its starting item across local scans and peer pulls.
 The cursor is stored beside the index under the maintenance lock. A local

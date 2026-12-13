@@ -1,6 +1,7 @@
 package vision.salient.choam.cli
 
 import com.github.ajalt.clikt.core.CliktCommand
+import com.github.ajalt.clikt.core.CliktError
 import com.github.ajalt.clikt.core.subcommands
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.options.flag
@@ -25,6 +26,7 @@ private const val PAGED_CATALOG_FORMAT = 3
 private const val MAX_CATALOG_PAGE_BYTES = 1024 * 1024
 private const val MAX_CATALOG_PAGES = 4096
 private const val MAX_PAGED_CATALOG_BYTES = 512L * 1024 * 1024
+internal const val CATALOG_DEFERRED_STATUS = 75
 private val enrollmentJson = Json { ignoreUnknownKeys = true }
 private val sha256Pattern = Regex("[a-f0-9]{64}")
 
@@ -304,8 +306,10 @@ private class PullCatalog : CliktCommand(name = "pull") {
                     }
                 }
                 if (available != manifest.pages.size) {
-                    echo("Staged $available/${manifest.pages.size} catalog pages, received $totalBytes bytes; active revision preserved")
-                    return
+                    throw CliktError(
+                        "Staged $available/${manifest.pages.size} catalog pages, received $totalBytes bytes. Active revision preserved.",
+                        statusCode = CATALOG_DEFERRED_STATUS,
+                    )
                 }
                 activateSnapshot(
                     indexPath, manifest.header(), manifestDigest,

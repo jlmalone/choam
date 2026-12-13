@@ -108,7 +108,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             readContinuations(continuationPath).intersect(config.enrollmentPaths.toSet())
         }
         var failures = 0
-        var deferredScans = 0
+        var deferredItems = 0
         var permissionRequired = false
         var remoteCompletionConfirmed = true
         for (offset in 0 until total) {
@@ -123,7 +123,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 val continuing = config.continuationScanSeconds != null && enrollment in continuations
                 scanAndPublish(config, choam, position, deadline, continuing) { scanStatus ->
                     if (config.continuationScanSeconds != null) {
-                        val updated = if (scanStatus == 75) continuations + enrollment else continuations - enrollment
+                        val updated = if (scanStatus == CATALOG_DEFERRED_STATUS) continuations + enrollment else continuations - enrollment
                         if (updated != continuations) {
                             writeMaintenanceState(continuationPath, Json.encodeToString(updated))
                             continuations = updated
@@ -140,11 +140,11 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                     peer.host, peer.origin, peer.root, config.indexPath,
                 )
                 stage("pull ${peerPosition + 1}", pull, 34, deadline).also {
-                    if (it != 0) remoteCompletionConfirmed = false
+                    if (it != 0 && it != CATALOG_DEFERRED_STATUS) remoteCompletionConfirmed = false
                 }
             }
-            if (position < localCount && status == 75) {
-                deferredScans++
+            if (status == CATALOG_DEFERRED_STATUS) {
+                deferredItems++
             } else if (status != 0) failures++
             if (completionReceipt && !remoteCompletionConfirmed) {
                 val deferred = total - offset - 1
@@ -156,7 +156,10 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             permissionRequired -> CliktError("$failures maintenance stages did not complete. Restore the scheduled scanner's volume and state access.",
                 statusCode = 77)
             failures != 0 -> CliktError("$failures maintenance stages did not complete")
-            deferredScans != 0 -> CliktError("$deferredScans catalog scans saved progress for a later cycle", statusCode = 75)
+            deferredItems != 0 -> CliktError(
+                "$deferredItems catalog maintenance items saved progress for a later cycle",
+                statusCode = CATALOG_DEFERRED_STATUS,
+            )
             else -> null
         }
         return CycleResult(failure, remoteCompletionConfirmed)
@@ -217,7 +220,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             "publish ${position + 1}", choam + listOf("publish", enrollment, config.indexPath),
             config.publishSeconds, deadline
         )
-        return if (result == 77 || result == 75) 1 else result
+        return if (result == 77 || result == CATALOG_DEFERRED_STATUS) 1 else result
     }
 
     private fun stage(label: String, command: List<String>, seconds: Long, deadline: Long): Int? {
