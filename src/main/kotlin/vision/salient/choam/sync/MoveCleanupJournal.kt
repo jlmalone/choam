@@ -4,6 +4,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFilePermissions
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.SQLException
@@ -106,6 +107,13 @@ internal class MoveCleanupJournal(
                     )
                     """.trimIndent()
                 )
+                statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS move_cleanup_restorations (
+                        attempt_id TEXT PRIMARY KEY,
+                        restored_file_key TEXT NOT NULL,
+                        restored_at TEXT NOT NULL
+                    )
+                """.trimIndent())
             }
             for (column in listOf("registry_source_machine", "source_parent_key", "source_change_time")) {
                 if (hasColumn(connection, column)) continue
@@ -178,6 +186,75 @@ internal class MoveCleanupJournal(
             }
         }
     }
+
+    /** Restore the staged inode without displacing an existing file at the original name. */
+    fun restoreStaged(attempt: Attempt): VerifyResult {
+        val source = Path.of(attempt.sourcePath).toAbsolutePath()
+        val parentKey = attempt.sourceParentKey
+        if (source != source.normalize() || parentKey == null || moveSourceParentKey(source) != parentKey ||
+            attempt.outcome in setOf("REMOVAL_CONFIRMED", "ABSENCE_RECONCILED")
+        ) return VerifyResult(false, "The original directory or interrupted cleanup could not be established")
+
+        val staged = moveCleanupStage(source, attempt.id)
+        return try {
+            val recordedKey = connection().use { connection ->
+                connection.prepareStatement(
+                    "SELECT restored_file_key FROM move_cleanup_restorations WHERE attempt_id = ?"
+                ).use { statement ->
+                    statement.setString(1, attempt.id)
+                    statement.executeQuery().use { if (it.next()) it.getString(1) else null }
+                }
+            }
+            if (Files.notExists(staged, NOFOLLOW_LINKS)) {
+                return if (recordedKey != null && regularFileKey(source) == recordedKey) {
+                    VerifyResult(true, "Staged source already restored")
+                } else VerifyResult(false, "No staged source could be confirmed")
+            }
+
+            val stageParent = moveSourceParentKey(staged)
+                ?: return VerifyResult(false, "The staging directory identity could not be established")
+            val privatePermissions = PosixFilePermissions.fromString("rwx------")
+            if (Files.getPosixFilePermissions(staged.parent, NOFOLLOW_LINKS) != privatePermissions) {
+                return VerifyResult(false, "The staging directory is no longer private")
+            }
+            val stagedKey = regularFileKey(staged)
+                ?: return VerifyResult(false, "The staged source lacks a regular-file identity")
+            if (recordedKey != null && recordedKey != stagedKey) {
+                return VerifyResult(false, "The staged source differs from the recorded restoration")
+            }
+            if (moveSourceParentKey(source) != parentKey || moveSourceParentKey(staged) != stageParent) {
+                return VerifyResult(false, "The original or staging directory changed")
+            }
+            if (Files.notExists(source, NOFOLLOW_LINKS)) Files.createLink(source, staged)
+            if (regularFileKey(source) != stagedKey || regularFileKey(staged) != stagedKey) {
+                return VerifyResult(false, "The original name is occupied or the staged file changed. No names removed.")
+            }
+            if (recordedKey == null) {
+                connection().use { connection ->
+                    connection.prepareStatement("""
+                        INSERT INTO move_cleanup_restorations (attempt_id, restored_file_key, restored_at)
+                        VALUES (?, ?, ?)
+                    """.trimIndent()).use { statement ->
+                        statement.setString(1, attempt.id)
+                        statement.setString(2, stagedKey)
+                        statement.setString(3, Instant.now().toString())
+                        check(statement.executeUpdate() == 1)
+                    }
+                }
+            }
+            if (moveSourceParentKey(source) != parentKey || moveSourceParentKey(staged) != stageParent ||
+                regularFileKey(source) != stagedKey || regularFileKey(staged) != stagedKey
+            ) return VerifyResult(false, "Restoration was recorded but filesystem identity changed. Staged file retained.")
+            VerifyResult(true, "Source name restored. The staged link remains at $staged")
+        } catch (error: Exception) {
+            VerifyResult(false, "Restoration did not finish. Inspect the original and staged paths (${error.message})")
+        }
+    }
+
+    private fun regularFileKey(path: Path): String? = runCatching {
+        val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        attributes.fileKey()?.toString()?.takeIf { attributes.isRegularFile }
+    }.getOrNull()
 
     /** The caller must supply a freshly verified destination for this guarded fingerprint. */
     fun remove(

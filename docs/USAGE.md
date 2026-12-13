@@ -82,6 +82,11 @@ staged file's identity and digest before unlinking it. A retained staged
 file appears in `choam move-cleanup <attempt-id>`. Registry replay refuses to
 proceed while the original or staged file is present or its absence is unknown.
 
+`choam move-cleanup <attempt-id> --restore-staged` restores the original
+name using a hard link on the same filesystem. It refuses a different file
+at that name, a changed parent directory, and non-regular staged files.
+The staged link is retained for inspection and does not duplicate file bytes.
+
 ### Offline catalog maintenance
 
 `choam offline-catalog maintain /absolute/path/to/maintenance.json` runs the

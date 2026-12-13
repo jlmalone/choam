@@ -33,8 +33,12 @@ class MoveCleanupCommand : CliktCommand(
     private val applyRegistry by option(
         "--apply-registry", help = "Recheck the destination and reconcile the exact unified registry location."
     ).flag()
+    private val restoreStaged by option(
+        "--restore-staged", help = "Restore a retained staged file to an unoccupied original name."
+    ).flag()
 
     override fun run() {
+        if (applyRegistry && restoreStaged) throw CliktError("Choose either registry replay or staged restoration.")
         val id = try {
             UUID.fromString(attemptId)
         } catch (_: IllegalArgumentException) {
@@ -82,6 +86,15 @@ class MoveCleanupCommand : CliktCommand(
         if (!Files.notExists(staged, NOFOLLOW_LINKS)) echo("  Staged source may remain: $staged")
         attempt.finishedAt?.let { echo("  Outcome recorded: $it") }
         if (applyRegistry) reconcile(journal, attempt)
+        if (restoreStaged) {
+            val lock = QueueRunLock()
+            if (!lock.tryAcquire()) throw CliktError("Another queue processor is active.")
+            lock.use {
+                val result = journal.restoreStaged(attempt)
+                if (!result.passed) throw CliktError(result.detail)
+                echo(result.detail)
+            }
+        }
     }
 
     private fun reconcile(journal: MoveCleanupJournal, attempt: MoveCleanupJournal.Attempt) {
