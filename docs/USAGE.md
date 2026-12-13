@@ -99,7 +99,8 @@ configuration privately alongside the local catalog index.
   "scanSeconds": 60,
   "maxEntries": 10000,
   "maxHashBytes": 1610612736,
-  "totalSeconds": 110
+  "totalSeconds": 110,
+  "publishSeconds": 8
 }
 ```
 
@@ -108,3 +109,9 @@ from the preceding revision when smaller than the snapshot. A receiver that
 misses a revision recovers from the latest scoped snapshot. The local SQLite
 transaction applies each delta and its cursor together. Scan and exchange
 failures preserve the last committed observations.
+
+Each cycle rotates its starting item across local scans and peer pulls.
+The cursor is stored beside the index under the maintenance lock. A local
+scan reserves time to publish within the cycle deadline. Set
+`publishSeconds` between 1 and 120 and below `totalSeconds` to accommodate
+larger catalog publications.

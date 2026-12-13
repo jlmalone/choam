@@ -7,7 +7,10 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.WRITE
 import java.util.concurrent.TimeUnit
@@ -25,6 +28,7 @@ private data class MaintenanceConfiguration(
     val maxEntries: Long = 10_000,
     val maxHashBytes: Long = 1_610_612_736,
     val totalSeconds: Long = 110,
+    val publishSeconds: Long = 8,
 )
 
 @Serializable
@@ -41,10 +45,11 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             Json.decodeFromString<MaintenanceConfiguration>(bytes.decodeToString(throwOnInvalidSequence = true))
         }
         validate(config)
-        val lockPath = Path.of(config.indexPath).parent.resolve("maintenance.lock")
+        val index = Path.of(config.indexPath)
+        val lockPath = index.parent.resolve("maintenance.lock")
         FileChannel.open(lockPath, CREATE, WRITE).use { channel ->
             val lock = channel.tryLock() ?: throw CliktError("Catalog maintenance is already active")
-            lock.use { maintain(config) }
+            lock.use { maintain(config, index.resolveSibling("${index.fileName}.maintenance-cursor")) }
         }
     }
 
@@ -54,41 +59,89 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         val paths = config.enrollmentPaths + listOf(config.sietchExecutable, config.indexPath, config.sshConfigPath)
         require(paths.all { Path.of(it).isAbsolute }) { "Maintenance paths must be absolute" }
         require(config.scanSeconds in 1..120 && config.maxEntries in 1..20_000 &&
-            config.maxHashBytes in 0..2_147_483_648L && config.totalSeconds in 1..300)
+            config.maxHashBytes in 0..2_147_483_648L && config.totalSeconds in 1..300 &&
+            config.publishSeconds in 1..120 && config.publishSeconds < config.totalSeconds)
     }
 
-    private fun maintain(config: MaintenanceConfiguration) {
+    private fun maintain(config: MaintenanceConfiguration, cursorPath: Path) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(config.totalSeconds)
         val choam = listOf(
             Path.of(System.getProperty("java.home"), "bin", "java").toString(),
             "-cp", System.getProperty("java.class.path"), "vision.salient.choam.MainKt", "offline-catalog",
         )
+        val localCount = config.enrollmentPaths.size
+        val total = localCount + config.peers.size
+        val start = reserveNextStart(cursorPath, total)
         var failures = 0
         var permissionRequired = false
-        for ((position, enrollment) in config.enrollmentPaths.withIndex()) {
-            val scan = listOf(
-                config.sietchExecutable, "observe", "--max-seconds", config.scanSeconds.toString(),
-                "--max-entries", config.maxEntries.toString(), "--max-hash-bytes", config.maxHashBytes.toString(),
-                enrollment,
-            )
-            val scanStatus = stage("scan ${position + 1}", scan, config.scanSeconds + 12, deadline)
-            if (scanStatus == 77) permissionRequired = true
-            if (scanStatus != 0 ||
-                stage("publish ${position + 1}", choam + listOf("publish", enrollment, config.indexPath), 8, deadline) != 0
-            ) failures++
-        }
-        for ((position, peer) in config.peers.withIndex()) {
-            val pull = choam + listOf(
-                "pull", "--ssh-config", config.sshConfigPath,
-                peer.host, peer.origin, peer.root, config.indexPath,
-            )
-            if (stage("pull ${position + 1}", pull, 34, deadline) != 0) failures++
+        for (offset in 0 until total) {
+            val position = (start + offset) % total
+            if (deadline - System.nanoTime() <= 0) {
+                echo("${total - offset} maintenance items deferred to a later cycle", err = true)
+                failures += total - offset
+                break
+            }
+            val status = if (position < localCount) {
+                scanAndPublish(config, choam, position, deadline).also {
+                    if (it == 77) permissionRequired = true
+                }
+            } else {
+                val peerPosition = position - localCount
+                val peer = config.peers[peerPosition]
+                val pull = choam + listOf(
+                    "pull", "--ssh-config", config.sshConfigPath,
+                    peer.host, peer.origin, peer.root, config.indexPath,
+                )
+                stage("pull ${peerPosition + 1}", pull, 34, deadline)
+            }
+            if (status != 0) failures++
         }
         if (permissionRequired) {
             throw CliktError("$failures maintenance stages did not complete. Restore the scheduled scanner's volume and state access.",
                 statusCode = 77)
         }
         if (failures != 0) throw CliktError("$failures maintenance stages did not complete")
+    }
+
+    private fun reserveNextStart(path: Path, count: Int): Int {
+        val current = if (Files.notExists(path, NOFOLLOW_LINKS)) 0 else {
+            Files.newInputStream(path, NOFOLLOW_LINKS).use {
+                it.readNBytes(16).decodeToString().trim().toIntOrNull()
+            }?.takeIf { it in 0 until count } ?: 0
+        }
+        val stage = Files.createTempFile(path.parent, "maintenance-cursor-", ".tmp")
+        try {
+            Files.writeString(stage, ((current + 1) % count).toString())
+            Files.move(stage, path, ATOMIC_MOVE, REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(stage)
+        }
+        return current
+    }
+
+    private fun scanAndPublish(
+        config: MaintenanceConfiguration, choam: List<String>, position: Int, deadline: Long,
+    ): Int? {
+        val enrollment = config.enrollmentPaths[position]
+        val scanDeadline = deadline - TimeUnit.SECONDS.toNanos(config.publishSeconds)
+        val scanAllowance = TimeUnit.NANOSECONDS.toSeconds(scanDeadline - System.nanoTime())
+        if (scanAllowance <= 0) {
+            echo("scan ${position + 1} deferred to preserve the publication budget", err = true)
+            return null
+        }
+        val scanSeconds = minOf(config.scanSeconds, (scanAllowance - 12).coerceAtLeast(1))
+        val scan = listOf(
+            config.sietchExecutable, "observe", "--max-seconds", scanSeconds.toString(),
+            "--max-entries", config.maxEntries.toString(), "--max-hash-bytes", config.maxHashBytes.toString(),
+            enrollment,
+        )
+        val status = stage("scan ${position + 1}", scan, scanSeconds + 12, scanDeadline)
+        if (status != 0) return status
+        val result = stage(
+            "publish ${position + 1}", choam + listOf("publish", enrollment, config.indexPath),
+            config.publishSeconds, deadline
+        )
+        return if (result == 77) 1 else result
     }
 
     private fun stage(label: String, command: List<String>, seconds: Long, deadline: Long): Int? {
