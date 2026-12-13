@@ -1408,16 +1408,19 @@ private enum class ComparisonPhase { UPSERTS, REMOVALS, READY }
 
 private data class CatalogComparison(val phase: ComparisonPhase, val after: String)
 
-private fun hasCompletePreparedRows(db: Connection, manifest: PagedCatalog, digest: String): Boolean =
+private fun hasCompletePreparedRows(
+    db: Connection, manifest: PagedCatalog, digest: String, attached: Boolean = false,
+): Boolean =
     db.createStatement().use { statement ->
+        val schema = if (attached) "prepared" else "main"
         val exists = statement.executeQuery("""
-            SELECT COUNT(*) FROM main.sqlite_master
+            SELECT COUNT(*) FROM $schema.sqlite_master
             WHERE type='table' AND name IN ('prepared_catalog', 'prepared_row_checkpoint')
         """.trimIndent()).use { it.next() && it.getInt(1) == 2 }
         if (!exists) return@use false
         statement.executeQuery("""
             SELECT p.digest, p.pages, c.rows
-            FROM main.prepared_catalog p JOIN main.prepared_row_checkpoint c ON c.id=p.id AND c.pages=p.pages
+            FROM $schema.prepared_catalog p JOIN $schema.prepared_row_checkpoint c ON c.id=p.id AND c.pages=p.pages
             WHERE p.id=1
         """.trimIndent()).use {
             it.next() && it.getString(1) == digest &&
@@ -1429,10 +1432,162 @@ private fun activateVerifiedPages(
     indexPath: Path, manifest: PagedCatalog, digest: String, preparedIndex: Path,
     deadline: Long?, checkTime: () -> Unit, beforeCommit: (Connection) -> Unit,
 ) {
+    if (Files.isRegularFile(indexPath, NOFOLLOW_LINKS) &&
+        readCursor(indexPath, manifest.origin, manifest.root) == null &&
+        activateNewCatalogRoot(indexPath, manifest, digest, preparedIndex, deadline, checkTime, beforeCommit)
+    ) return
     val comparisonBase = comparePreparedCatalog(indexPath, preparedIndex, manifest, digest, deadline, checkTime)
     activateSnapshot(indexPath, manifest.header(), digest,
         expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size,
         deadline = deadline, comparisonBase = comparisonBase, beforeCommit = beforeCommit)
+}
+
+private data class PendingRootRows(val revision: Long, val digest: String, val after: String, val rows: Int)
+
+private fun activateNewCatalogRoot(
+    indexPath: Path, manifest: PagedCatalog, digest: String, preparedIndex: Path,
+    deadline: Long?, checkTime: () -> Unit, beforeCommit: (Connection) -> Unit,
+): Boolean {
+    checkTime()
+    val finished = DriverManager.getConnection("jdbc:sqlite:${indexPath.toAbsolutePath().toUri()}?mode=rw").use { db ->
+        // Older indexes take the existing bulk path to establish the FTS schema.
+        val indexed = db.createStatement().use {
+            it.executeQuery("SELECT 1 FROM sqlite_master WHERE name='offline_path_insert' AND type='trigger'").use { rows -> rows.next() }
+        }
+        if (!indexed) return false
+        db.prepareStatement("ATTACH DATABASE ? AS prepared").use {
+            it.setString(1, "${preparedIndex.toAbsolutePath().toUri()}?mode=ro")
+            it.execute()
+        }
+        db.createStatement().use {
+            it.execute("PRAGMA busy_timeout=0")
+            it.execute("BEGIN IMMEDIATE")
+        }
+        try {
+            if (deadline != null) ProgressHandler.setHandler(db, 1_000, object : ProgressHandler() {
+                override fun progress(): Int = if (System.nanoTime() - deadline >= 0) 1 else 0
+            })
+            if (cursor(db, manifest.origin, manifest.root) != null) {
+                db.createStatement().use { it.execute("ROLLBACK") }
+                return false
+            }
+            if (!hasCompletePreparedRows(db, manifest, digest, attached = true)) {
+                db.createStatement().use { it.execute("ROLLBACK") }
+                return false
+            }
+            val done = stageNewCatalogRoot(db, manifest, digest, beforeCommit)
+            checkTime()
+            db.createStatement().use { it.execute("COMMIT") }
+            done
+        } catch (failure: Exception) {
+            if (deadline != null) ProgressHandler.clearHandler(db)
+            runCatching { db.createStatement().use { it.execute("ROLLBACK") } }
+                .exceptionOrNull()?.let(failure::addSuppressed)
+            if (failure is SQLException && failure.errorCode == 9) checkTime()
+            throw failure
+        }
+    }
+    if (!finished) throw CliktError(
+        "New catalog root is still being indexed. It remains unpublished.", statusCode = CATALOG_DEFERRED_STATUS,
+    )
+    return true
+}
+
+private fun stageNewCatalogRoot(
+    db: Connection, manifest: PagedCatalog, digest: String, beforeCommit: (Connection) -> Unit,
+): Boolean {
+    db.createStatement().use {
+        it.execute("""
+            CREATE TABLE IF NOT EXISTS offline_pending_roots (
+                origin TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL,
+                after_path TEXT NOT NULL, rows INTEGER NOT NULL, PRIMARY KEY(origin, root)
+            )
+        """.trimIndent())
+    }
+    val pending = db.prepareStatement("""
+        SELECT revision, digest, after_path, rows FROM offline_pending_roots WHERE origin=? AND root=?
+    """.trimIndent()).use {
+        it.setString(1, manifest.origin)
+        it.setString(2, manifest.root)
+        it.executeQuery().use { row ->
+            if (row.next()) PendingRootRows(row.getLong(1), row.getString(2), row.getString(3), row.getInt(4)) else null
+        }
+    }
+    if (pending != null && pending.digest != digest) require(manifest.revision > pending.revision) {
+        "New catalog root would replace newer or conflicting pending evidence"
+    }
+    val previous = pending?.takeIf { it.digest == digest && it.rows >= 0 }
+    if (previous == null) {
+        // Rows without a published root are invisible to catalog readers. A superseded
+        // upload discards only that root's unpublished rows, in bounded batches.
+        val removed = db.prepareStatement("""
+            DELETE FROM offline_locations WHERE origin=? AND root=? AND path IN (
+                SELECT path FROM offline_locations WHERE origin=? AND root=? ORDER BY path LIMIT 512
+            )
+        """.trimIndent()).use {
+            it.setString(1, manifest.origin)
+            it.setString(2, manifest.root)
+            it.setString(3, manifest.origin)
+            it.setString(4, manifest.root)
+            it.executeUpdate()
+        }
+        if (removed != 0) {
+            // Mark the staged rows as invalid before cleanup can be interrupted or superseded.
+            savePendingRoot(db, manifest, digest, "", -1)
+            return false
+        }
+    }
+    val after = previous?.after.orEmpty()
+    val last = db.prepareStatement("""
+        SELECT max(path) FROM (
+            SELECT path FROM prepared.incoming_locations WHERE path>? ORDER BY path LIMIT 512
+        )
+    """.trimIndent()).use {
+        it.setString(1, after)
+        it.executeQuery().use { row ->
+            check(row.next())
+            row.getString(1)
+        }
+    }
+    val inserted = if (last == null) 0 else db.prepareStatement("""
+        INSERT INTO offline_locations(origin,root,path,sha256,size,verified_at)
+        SELECT ?,?,path,sha256,size,verified_at FROM prepared.incoming_locations WHERE path>? AND path<=?
+    """.trimIndent()).use {
+        it.setString(1, manifest.origin)
+        it.setString(2, manifest.root)
+        it.setString(3, after)
+        it.setString(4, last)
+        it.executeUpdate()
+    }
+    val total = Math.addExact(previous?.rows ?: 0, inserted)
+    require(total <= manifest.count)
+    if (total < manifest.count) {
+        require(inserted > 0 && last != null) { "Prepared catalog is missing rows" }
+        savePendingRoot(db, manifest, digest, last, total)
+        return false
+    }
+    writeActiveCatalogRoot(db, manifest.header(), digest)
+    beforeCommit(db)
+    db.prepareStatement("DELETE FROM offline_pending_roots WHERE origin=? AND root=?").use {
+        it.setString(1, manifest.origin)
+        it.setString(2, manifest.root)
+        it.executeUpdate()
+    }
+    return true
+}
+
+private fun savePendingRoot(
+    db: Connection, manifest: PagedCatalog, digest: String, after: String, rows: Int,
+) {
+    db.prepareStatement("INSERT OR REPLACE INTO offline_pending_roots VALUES (?,?,?,?,?,?)").use {
+        it.setString(1, manifest.origin)
+        it.setString(2, manifest.root)
+        it.setLong(3, manifest.revision)
+        it.setString(4, digest)
+        it.setString(5, after)
+        it.setInt(6, rows)
+        it.executeUpdate()
+    }
 }
 
 private fun comparePreparedCatalog(
