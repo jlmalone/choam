@@ -1,6 +1,7 @@
 package vision.salient.choam.sync
 
 import vision.salient.choam.config.MachineProfile
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -31,7 +32,8 @@ internal class MoveCleanupJournal(
         val finishedAt: String?,
         val registrySourceMachine: String?,
         val sourceParentKey: String?,
-        val sourceChangeTime: String?
+        val sourceChangeTime: String?,
+        val registryReconciledAt: String? = null,
     )
 
     private fun readConnection(): Connection =
@@ -58,11 +60,12 @@ internal class MoveCleanupJournal(
             val sourceMachine = if (hasColumn(connection, "registry_source_machine")) "registry_source_machine" else "NULL"
             val parentKey = if (hasColumn(connection, "source_parent_key")) "source_parent_key" else "NULL"
             val changeTime = if (hasColumn(connection, "source_change_time")) "source_change_time" else "NULL"
+            val reconciledAt = if (hasColumn(connection, "registry_reconciled_at")) "registry_reconciled_at" else "NULL"
             connection.prepareStatement(
                 """
                 SELECT attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
                        source_sha256, destination_machine, destination_path, authorized_at, outcome, finished_at,
-                       $sourceMachine, $parentKey, $changeTime
+                       $sourceMachine, $parentKey, $changeTime, $reconciledAt
                 FROM move_cleanup_attempts WHERE attempt_id = ?
                 """.trimIndent()
             ).use { statement ->
@@ -73,7 +76,7 @@ internal class MoveCleanupJournal(
                         rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4),
                         rows.getLong(5), rows.getString(6), rows.getString(7), rows.getString(8),
                         rows.getString(9), rows.getString(10), rows.getString(11), rows.getString(12),
-                        rows.getString(13), rows.getString(14), rows.getString(15)
+                        rows.getString(13), rows.getString(14), rows.getString(15), rows.getString(16)
                     )
                 }
             }
@@ -104,7 +107,8 @@ internal class MoveCleanupJournal(
                         finished_at TEXT,
                         registry_source_machine TEXT,
                         source_parent_key TEXT,
-                        source_change_time TEXT
+                        source_change_time TEXT,
+                        registry_reconciled_at TEXT
                     )
                     """.trimIndent()
                 )
@@ -116,7 +120,7 @@ internal class MoveCleanupJournal(
                     )
                 """.trimIndent())
             }
-            for (column in listOf("registry_source_machine", "source_parent_key", "source_change_time")) {
+            for (column in listOf("registry_source_machine", "source_parent_key", "source_change_time", "registry_reconciled_at")) {
                 if (hasColumn(connection, column)) continue
                 try {
                     connection.createStatement().use {
@@ -259,6 +263,31 @@ internal class MoveCleanupJournal(
 
     data class CleanupResult(val removal: VerifyResult, val registry: VerifyResult?)
 
+    /** Record completion only after the separate registry transaction commits. */
+    fun recordRegistryResult(attempt: String, result: VerifyResult): VerifyResult {
+        val recorded = result.passed && try {
+            connection().use { connection ->
+                connection.prepareStatement("""
+                    UPDATE move_cleanup_attempts
+                    SET registry_reconciled_at = COALESCE(registry_reconciled_at, ?)
+                    WHERE attempt_id = ? AND registry_source_machine IS NOT NULL
+                      AND outcome IN ('REMOVAL_CONFIRMED', 'ABSENCE_RECONCILED')
+                """.trimIndent()).use { statement ->
+                    statement.setString(1, Instant.now().toString())
+                    statement.setString(2, attempt)
+                    statement.executeUpdate() == 1
+                }
+            }
+        } catch (_: SQLException) {
+            false
+        } catch (_: IOException) {
+            false
+        }
+        if (recorded) return result
+        val detail = if (result.passed) "Registry updated but its journal receipt could not be recorded" else result.detail
+        return VerifyResult(false, "$detail. Inspect with choam move-cleanup $attempt.")
+    }
+
     /** The caller has freshly verified the exact destination. Keep registry evidence separate from removal. */
     fun removeAndReconcile(
         guard: SourceGuard, sourceMachine: String?, destinationMachine: String, destinationPath: String,
@@ -277,9 +306,7 @@ internal class MoveCleanupJournal(
             val result = MoveRegistryReconciler.reconcile(
                 registry, sourceMachine, guard.sourcePath, destinationMachine, destination, guard.fingerprint
             )
-            if (result.passed) result else VerifyResult(
-                false, "${result.detail}. Inspect with choam move-cleanup $attempt."
-            )
+            recordRegistryResult(attempt, result)
         } else observed
         return CleanupResult(removal, registryResult)
     }

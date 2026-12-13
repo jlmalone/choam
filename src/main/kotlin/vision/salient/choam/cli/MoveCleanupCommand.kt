@@ -86,6 +86,9 @@ class MoveCleanupCommand : CliktCommand(
         val staged = moveCleanupStage(Path.of(attempt.sourcePath), attempt.id)
         if (!Files.notExists(staged, NOFOLLOW_LINKS)) echo("  Staged source may remain: $staged")
         attempt.finishedAt?.let { echo("  Outcome recorded: $it") }
+        if (attempt.registrySourceMachine != null) {
+            echo("  Registry reconciliation recorded: ${attempt.registryReconciledAt ?: "unknown"}")
+        }
         if (applyRegistry) reconcile(journal, attempt)
         if (restoreStaged) {
             val lock = QueueRunLock()
@@ -151,10 +154,11 @@ class MoveCleanupCommand : CliktCommand(
                 echo("Verified destination location recorded. Source location retained because removal was unconfirmed.")
                 return
             }
-            val result = MoveRegistryReconciler.reconcile(
+            val reconciliation = MoveRegistryReconciler.reconcile(
                 registry,
                 sourceMachine, attempt.sourcePath, remote.name, attempt.destinationPath, fingerprint
             )
+            val result = journal.recordRegistryResult(attempt.id, reconciliation)
             if (!result.passed) throw CliktError(result.detail)
             echo(result.detail)
         }
