@@ -229,28 +229,6 @@ class QueueProcessor(
         }
     }
 
-    /**
-     * After a MOVE deletes its source, confirm no real payload survived. Returns the surviving
-     * non-junk files (empty = clean). A silent partial delete — e.g. `File.delete()` /
-     * `deleteRecursively()` failing on a locked file, or another process re-creating a file mid-walk
-     * — must NEVER be reported as COMPLETED while real source files remain. Volatile junk
-     * (.DS_Store, *.tmp, *.part) is ignored: it is not payload, was never transferred, and an
-     * external writer re-creating it should not fail an otherwise-complete move.
-     */
-    private fun survivingSourceFiles(srcFile: File): List<File> {
-        if (!srcFile.exists()) return emptyList()
-        // Best-effort sweep of leftover junk + now-empty dirs so a clean move fully removes the
-        // source folder even when only excluded files remained after the payload delete.
-        srcFile.walkBottomUp().forEach { f ->
-            if (f.isFile && isExcludedFromTree(f.name)) runCatching { f.delete() }
-        }
-        srcFile.walkBottomUp().filter { it.isDirectory }.forEach { d ->
-            if (d.listFiles()?.isEmpty() == true) runCatching { d.delete() }
-        }
-        if (!srcFile.exists()) return emptyList()
-        return srcFile.walkTopDown().filter { it.isFile && !isExcludedFromTree(it.name) }.toList()
-    }
-
     private fun processSingle(
         entry: TransferQueueEntry,
         localMachine: MachineProfile
@@ -271,6 +249,13 @@ class QueueProcessor(
             // looks frozen. Backoff makes the drain skip past to other transfers and lets a
             // permanently-missing source exhaust its retries and drop out of contention.
             failWithBackoff(entry, "Source not found")
+            return SingleResult.FAILED
+        }
+
+        if (entry.mode == TransferMode.MOVE && !Files.isRegularFile(srcFile.toPath(), NOFOLLOW_LINKS)) {
+            val reason = "Queued MOVE requires a regular source file. Directory cleanup is paused pending per-file verification. Use COPY to retain the originals."
+            echo("  ${entry.id}: $reason")
+            failWithBackoff(entry, reason)
             return SingleResult.FAILED
         }
 
@@ -426,16 +411,9 @@ class QueueProcessor(
                             // "if it's byte-for-byte on the other side, delete the source" guarantee:
                             // trust real SHA-256 over stale/partial manifest state so a genuinely-present
                             // copy completes instead of looping.
-                            val authoritative = if (srcFile.isDirectory) {
-                                val remoteDirPath = ManifestWriter.resolveRemoteDirPath(srcFile, entry.destinationPath)
-                                val vr = PostTransferVerifier.verifyDirectory(srcFile, remoteDirPath, remoteMachine, route)
-                                if (vr.hashMismatches.isNotEmpty()) {
-                                    echo("  ${entry.id}: HASH MISMATCH on ${vr.hashMismatches.size} file(s) — possible corruption")
-                                }
-                                vr.failed.isEmpty()
-                            } else {
-                                PostTransferVerifier.verifySingleFile(srcFile, entry.destinationPath, remoteMachine, route)
-                            }
+                            val authoritative = PostTransferVerifier.verifySingleFile(
+                                srcFile, entry.destinationPath, remoteMachine, route
+                            )
                             if (!authoritative) {
                                 echo("  ${entry.id}: ${metadataOnly.size}/$totalFiles file(s) not confirmed byte-identical at destination — source kept")
                                 failWithBackoff(entry,
@@ -446,51 +424,14 @@ class QueueProcessor(
                             echo("  ${entry.id}: $totalFiles file(s) authoritatively verified by SHA-256 at destination")
                         }
 
-                        // Build manifest BEFORE deleting source
-                        val precomputedManifest = if (srcFile.isDirectory) {
-                            try {
-                                val existingManifest = ChoamManifest.load(srcFile)
-                                val tree = DirectoryMerkleTree.buildLocal(srcFile, existingManifest)
-                                tree.toManifest(srcFile)
-                            } catch (e: Exception) {
-                                logger.warn { "Pre-move manifest build failed (non-fatal): ${e.message}" }
-                                null
-                            }
-                        } else null
-
                         echo("  ${entry.id}: $totalFiles file(s) verified (size + SHA-256) at destination")
-                        if (srcFile.isDirectory) {
-                            srcFile.walkBottomUp().forEach { it.delete() }
-                            // Honesty check: never report COMPLETED while real source files survive
-                            // (locked file, or an external process re-creating one mid-walk). The
-                            // destination copy is verified safe, so this is a source-reclaim failure,
-                            // not data loss — fail with backoff instead of a false success.
-                            val survivors = survivingSourceFiles(srcFile)
-                            if (survivors.isNotEmpty()) {
-                                echo("  ${entry.id}: ${survivors.size} source file(s) survived deletion — destination copy is verified/safe, source kept")
-                                failWithBackoff(entry,
-                                    "Move incomplete: ${survivors.size} source file(s) could not be deleted " +
-                                        "(destination copy is verified and safe): ${survivors.take(3).joinToString { it.name }}")
-                                return SingleResult.FAILED
-                            }
-                            echo("  ${entry.id}: deleted local ${srcFile.name}/ ($totalFiles files)")
-                        } else {
-                            Files.deleteIfExists(Path.of(entry.sourcePath))
-                            // For SQLite MOVE: also delete WAL and SHM
-                            if (SourceGuard.isSqlite(entry.sourcePath)) {
-                                Files.deleteIfExists(Path.of("${entry.sourcePath}-wal"))
-                                Files.deleteIfExists(Path.of("${entry.sourcePath}-shm"))
-                            }
-                            echo("  ${entry.id}: deleted local ${srcFile.name}")
+                        Files.deleteIfExists(Path.of(entry.sourcePath))
+                        // For SQLite MOVE: also delete WAL and SHM
+                        if (SourceGuard.isSqlite(entry.sourcePath)) {
+                            Files.deleteIfExists(Path.of("${entry.sourcePath}-wal"))
+                            Files.deleteIfExists(Path.of("${entry.sourcePath}-shm"))
                         }
-
-                        // Backfill remote manifest for directory moves
-                        if (precomputedManifest != null) {
-                            val remoteDirPath = ManifestWriter.resolveRemoteDirPath(srcFile, entry.destinationPath)
-                            ManifestWriter.writeRemoteManifestOnly(
-                                precomputedManifest, remoteDirPath, remoteMachine, route, echo
-                            )
-                        }
+                        echo("  ${entry.id}: deleted local ${srcFile.name}")
                     } else {
                         echo("  ${entry.id}: already present at destination — skipping")
                         // Backfill manifests on already-identical directory copies
@@ -668,79 +609,21 @@ class QueueProcessor(
                         }
                     }
 
-                    if (srcFile.isDirectory) {
-                        // Build manifest BEFORE verification (source will be deleted)
-                        val precomputedManifest = try {
-                            val existingManifest = ChoamManifest.load(srcFile)
-                            val tree = DirectoryMerkleTree.buildLocal(srcFile, existingManifest)
-                            tree.toManifest(srcFile)
-                        } catch (e: Exception) {
-                            logger.warn { "Pre-move manifest build failed (non-fatal): ${e.message}" }
-                            null
+                    val verified = PostTransferVerifier.verifySingleFile(
+                        srcFile, entry.destinationPath, remoteMachine, route
+                    )
+                    if (verified) {
+                        Files.deleteIfExists(Path.of(entry.sourcePath))
+                        // For SQLite MOVE: also delete WAL and SHM
+                        if (SourceGuard.isSqlite(entry.sourcePath)) {
+                            Files.deleteIfExists(Path.of("${entry.sourcePath}-wal"))
+                            Files.deleteIfExists(Path.of("${entry.sourcePath}-shm"))
                         }
-
-                        val remoteDirPath = ManifestWriter.resolveRemoteDirPath(srcFile, entry.destinationPath)
-                        val verifyResult = PostTransferVerifier.verifyDirectory(
-                            srcFile, remoteDirPath, remoteMachine, route
-                        )
-
-                        if (verifyResult.hashMismatches.isNotEmpty()) {
-                            echo("  ${entry.id}: HASH MISMATCH on ${verifyResult.hashMismatches.size} file(s) — possible corruption:")
-                            verifyResult.hashMismatches.forEach { echo("    MISMATCH: $it") }
-                        }
-
-                        if (verifyResult.failed.isEmpty()) {
-                            // All files verified by size + SHA-256 — delete source
-                            srcFile.deleteRecursively()
-                            // Honesty check: a discarded deleteRecursively() return (locked file, or
-                            // an external writer re-creating one) must not masquerade as a clean move.
-                            val survivors = survivingSourceFiles(srcFile)
-                            if (survivors.isNotEmpty()) {
-                                moveVerificationFailed = true
-                                moveVerificationError = "Move incomplete: ${survivors.size} source file(s) survived deletion " +
-                                    "(destination copy verified/safe): ${survivors.take(3).joinToString { it.name }}"
-                            } else {
-                                echo("  ${entry.id}: moved ${srcFile.name}/ (${verifyResult.verified} files verified by SHA-256)")
-                                if (precomputedManifest != null) {
-                                    ManifestWriter.writeRemoteManifestOnly(
-                                        precomputedManifest, remoteDirPath, remoteMachine, route, echo
-                                    )
-                                }
-                            }
-                        } else {
-                            // Partial: delete only verified files, keep unverified
-                            val allFiles = srcFile.walkTopDown().filter { it.isFile }.toList()
-                            val failedSet = verifyResult.failed.toSet()
-                            for (file in allFiles) {
-                                val relPath = file.relativeTo(srcFile).path
-                                if (relPath !in failedSet) file.delete()
-                            }
-                            srcFile.walkBottomUp().filter { it.isDirectory }.forEach { dir ->
-                                if (dir.listFiles()?.isEmpty() == true) dir.delete()
-                            }
-                            echo("  ${entry.id}: partial move — ${verifyResult.verified} verified, ${verifyResult.failed.size} UNVERIFIED (source kept):")
-                            verifyResult.failed.forEach { echo("    UNVERIFIED: $it") }
-                            moveVerificationFailed = true
-                            moveVerificationError = "Move verification failed: ${verifyResult.failed.size} file(s) unverified" +
-                                if (verifyResult.hashMismatches.isNotEmpty()) " (${verifyResult.hashMismatches.size} hash mismatch)" else ""
-                        }
+                        echo("  ${entry.id}: moved ${srcFile.name} (SHA-256 verified, source guarded)")
                     } else {
-                        val verified = PostTransferVerifier.verifySingleFile(
-                            srcFile, entry.destinationPath, remoteMachine, route
-                        )
-                        if (verified) {
-                            Files.deleteIfExists(Path.of(entry.sourcePath))
-                            // For SQLite MOVE: also delete WAL and SHM
-                            if (SourceGuard.isSqlite(entry.sourcePath)) {
-                                Files.deleteIfExists(Path.of("${entry.sourcePath}-wal"))
-                                Files.deleteIfExists(Path.of("${entry.sourcePath}-shm"))
-                            }
-                            echo("  ${entry.id}: moved ${srcFile.name} (SHA-256 verified, source guarded)")
-                        } else {
-                            echo("  ${entry.id}: transferred but verification failed — source kept")
-                            moveVerificationFailed = true
-                            moveVerificationError = "Move verification failed: SHA-256 mismatch or unavailable for ${srcFile.name}"
-                        }
+                        echo("  ${entry.id}: transferred but verification failed — source kept")
+                        moveVerificationFailed = true
+                        moveVerificationError = "Move verification failed: SHA-256 mismatch or unavailable for ${srcFile.name}"
                     }
                 } else {
                     echo("  ${entry.id}: sent ${srcFile.name}")

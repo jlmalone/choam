@@ -165,15 +165,9 @@ class SendCommand : CliktCommand(
             else -> TransferPriority.NORMAL
         }
 
-        // Guard: reject direct directory --move (must use --queue --move)
-        if (move && !queue) {
-            val hasDirectory = expandedSources.any { File(it).isDirectory }
-            if (hasDirectory) {
-                echo("Error: Direct directory --move is not supported.")
-                echo("Use: choam send <dir> <dest> --move --queue")
-                echo("Queued moves use tree-aware SHA-256 verification before deleting source files.")
-                exitProcess(1)
-            }
+        if (move && expandedSources.any { !Files.isRegularFile(Path.of(it), java.nio.file.LinkOption.NOFOLLOW_LINKS) }) {
+            echo("Error: MOVE requires regular source files. Use send without --move to retain the originals.", err = true)
+            exitProcess(1)
         }
 
         // Queue mode: add to queue and exit

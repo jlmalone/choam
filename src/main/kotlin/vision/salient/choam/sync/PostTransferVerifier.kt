@@ -292,21 +292,6 @@ object PostTransferVerifier {
         return DirectoryVerifyResult(verified.size, failed, hashMismatches)
     }
 
-    /**
-     * Delete verified files and clean up empty directories.
-     * Call this AFTER verifyDirectory() returns with the files to keep/delete.
-     */
-    fun deleteVerifiedFiles(sourceDir: File, verifiedCount: Int, failedCount: Int) {
-        if (failedCount > 0) {
-            // Partial: only delete files that were verified
-            // Re-walk to find files — verified files are those NOT in the failed set
-            // Caller should use the verified list from verifyDirectory instead
-            return
-        }
-        // All verified — delete everything
-        sourceDir.deleteRecursively()
-    }
-
     /** Compute SHA-256 of a local file. */
     fun computeSha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")

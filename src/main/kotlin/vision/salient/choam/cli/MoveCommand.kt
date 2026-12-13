@@ -1,22 +1,18 @@
 package vision.salient.choam.cli
 
 import com.github.ajalt.clikt.core.CliktCommand
+import com.github.ajalt.clikt.core.CliktError
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.required
 import mu.KotlinLogging
-import vision.salient.choam.config.ChoamConfigLoader
 import vision.salient.choam.dag.ConfigResolver
-import vision.salient.choam.lowPriority
-import vision.salient.choam.config.MachineProfile
 import vision.salient.choam.network.NetworkDetector
 import vision.salient.choam.sync.RsyncTransferEngine
 import vision.salient.choam.network.TransferResult
-import java.io.File
 import java.net.InetAddress
 import java.sql.DriverManager
-import java.util.concurrent.TimeUnit
 
 private val logger = KotlinLogging.logger {}
 
@@ -40,25 +36,10 @@ data class MoveResult(
 class MoveCommand : CliktCommand(
     name = "move",
     help = """
-        Verified relocation of a repository between machines.
+        Preview repository relocation between machines with --dry-run.
+        Live repository MOVE is paused pending per-file source cleanup verification.
+        Use pull, push, or a queued COPY as appropriate to retain the originals.
 
-        Copies files from the source machine to the target machine, verifies all files
-        arrived intact on the target, then — and ONLY then — deletes the source files
-        and updates the registry.
-
-        This is NOT deletion — it's relocation with proof. The CID still exists,
-        just somewhere else.
-
-        Safety guarantees:
-          - Source files are ONLY deleted after ALL target files are verified
-          - If verification fails on ANY file, source is preserved and user is alerted
-          - The move is atomic from the user's perspective
-          - --dry-run shows what would happen without transferring or deleting anything
-          - At least one of --from/--to must be the local machine (rsync limitation)
-
-        Examples:
-          choam move film --from server --to laptop
-          choam move film --from server --to laptop --dry-run
     """.trimIndent()
 ) {
     private val repo by argument(help = "Repository name to move")
@@ -67,6 +48,9 @@ class MoveCommand : CliktCommand(
     private val dryRun by option("--dry-run", "-n", help = "Show what would be moved without transferring or deleting").flag()
 
     override fun run() {
+        if (!dryRun) {
+            throw CliktError("Live repository MOVE is paused pending per-file cleanup verification. Use --dry-run to preview or copy to retain the originals.")
+        }
         val config = try {
             ConfigResolver.resolve()
         } catch (e: Exception) {
@@ -119,9 +103,7 @@ class MoveCommand : CliktCommand(
 
         if (!sourceIsLocal && !targetIsLocal) {
             echo("Error: At least one of --from/--to must be the local machine ($localMachineKey).", err = true)
-            echo("  rsync requires at least one local side. Use two commands:", err = true)
-            echo("  1. choam pull $repo --from $from", err = true)
-            echo("  2. Then from $to: choam move $repo --from $to --to $to-target", err = true)
+            echo("  Run the preview on one of the two machines.", err = true)
             return
         }
 
@@ -132,7 +114,7 @@ class MoveCommand : CliktCommand(
         echo("Move: $repo")
         echo("  From: $from ($sourceRepoPath)")
         echo("  To:   $to ($targetRepoPath)")
-        echo("  Mode: ${if (dryRun) "DRY RUN" else "live"}")
+        echo("  Mode: DRY RUN")
         echo()
 
         echo("Checking reachability ($remoteIp)...")
@@ -165,7 +147,7 @@ class MoveCommand : CliktCommand(
             targetMachine = if (!targetIsLocal) targetMachine else null,
             route = route,
             excludePatterns = excludePatterns,
-            dryRun = dryRun
+            dryRun = true
         )
 
         when (transferResult) {
@@ -179,141 +161,7 @@ class MoveCommand : CliktCommand(
             }
         }
 
-        if (dryRun) {
-            echo()
-            echo("DRY RUN — no files were transferred, verified, deleted, or registry updated.")
-            echo("Run without --dry-run to execute the move.")
-            return
-        }
-
-        echo()
-
-        // ============ PHASE 2: VERIFY ============
-        echo("Phase 2: Verify files on target ($to)")
-
-        // Build the list of files we expect on the target
-        // Walk the source (local or remote) to get relative paths, then check they exist on target
-        val filePaths: List<String>
-        val verifyResult: VerifyResult
-
-        if (targetIsLocal) {
-            // Source is remote, target is local — verify local files
-            filePaths = listLocalFiles(targetRepoPath)
-            echo("  ${filePaths.size} files to verify locally...")
-            verifyResult = VerifyCommand.verifyLocalPaths(to, filePaths)
-        } else {
-            // Source is local, target is remote — verify remote files
-            filePaths = listLocalFiles(sourceRepoPath)
-            // Convert to target paths (replace source prefix with target prefix)
-            val targetPaths = filePaths.map { buildTargetPath(it, sourceRepoPath, targetRepoPath) }
-            echo("  ${targetPaths.size} files to verify on remote...")
-            verifyResult = VerifyCommand.verifyRemotePaths(to, targetMachine, remoteIp, targetPaths)
-        }
-
-        echo("  Verified: ${verifyResult.verified} / ${verifyResult.registered}")
-        if (verifyResult.missing > 0) {
-            echo()
-            echo("\u001b[31mVerification FAILED — ${verifyResult.missing} files missing on target!\u001b[0m", err = true)
-            echo("Source files are PRESERVED. No deletions performed.", err = true)
-            if (verifyResult.missingPaths.size <= 20) {
-                echo("Missing files:", err = true)
-                for (path in verifyResult.missingPaths) {
-                    echo("  $path", err = true)
-                }
-            } else {
-                echo("First 20 missing files:", err = true)
-                for (path in verifyResult.missingPaths.take(20)) {
-                    echo("  $path", err = true)
-                }
-                echo("  ... and ${verifyResult.missingPaths.size - 20} more", err = true)
-            }
-            return
-        }
-
-        echo("\u001b[32mAll files verified\u001b[0m")
-        echo()
-
-        // ============ PHASE 3: DELETE SOURCE ============
-        echo("Phase 3: Delete source files on $from")
-
-        val deleteOk = if (sourceIsLocal) {
-            deleteLocalDirectory(sourceRepoPath)
-        } else {
-            deleteRemoteDirectory(sourceMachine, remoteIp, sourceRepoPath)
-        }
-
-        if (!deleteOk) {
-            echo("\u001b[33mWarning: Source deletion failed. Files may still exist on $from.\u001b[0m", err = true)
-            echo("Target files are intact. You may need to clean up $from manually.", err = true)
-        } else {
-            echo("\u001b[32mSource deleted\u001b[0m")
-        }
-        echo()
-
-        // ============ PHASE 4: UPDATE REGISTRY ============
-        echo("Phase 4: Update registry")
-
-        val unifiedDbPath = "${System.getProperty("user.home")}/.choam/unified_registry.db"
-        if (File(unifiedDbPath).exists()) {
-            val updated = updateRegistryAfterMove(unifiedDbPath, from, to, sourceRepoPath, targetRepoPath)
-            echo("  Updated $updated registry entries ($from → $to)")
-        } else {
-            echo("  No unified registry found — skipping registry update.")
-            echo("  Run 'choam catalog-sync' to rebuild after move.")
-        }
-
-        echo()
-        echo("\u001b[32mMove complete:\u001b[0m $repo relocated from $from to $to")
-        echo("  Files verified: ${verifyResult.verified}")
-        echo("  Source deleted: $deleteOk")
-    }
-
-    private fun listLocalFiles(dirPath: String): List<String> {
-        val dir = File(dirPath)
-        if (!dir.exists() || !dir.isDirectory) return emptyList()
-        val files = mutableListOf<String>()
-        dir.walkTopDown()
-            .filter { it.isFile }
-            .forEach { files.add(it.absolutePath) }
-        return files
-    }
-
-    private fun deleteLocalDirectory(dirPath: String): Boolean {
-        return try {
-            val dir = File(dirPath)
-            if (!dir.exists()) return true
-            dir.deleteRecursively()
-        } catch (e: Exception) {
-            logger.error(e) { "Failed to delete local directory $dirPath" }
-            false
-        }
-    }
-
-    private fun deleteRemoteDirectory(machine: MachineProfile, ip: String, dirPath: String): Boolean {
-        return try {
-            val sshUser = machine.sshUser?.let { "$it@" } ?: ""
-            val portArgs = if (machine.sshPort != 22) listOf("-p", machine.sshPort.toString()) else emptyList()
-            val cmd = lowPriority(listOf("ssh") + portArgs + listOf(
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=10",
-                "$sshUser$ip",
-                "rm -rf ${shellEscape(dirPath)}"
-            ))
-            logger.info { "Remote delete: ${cmd.joinToString(" ")}" }
-            val process = ProcessBuilder(cmd)
-                .redirectErrorStream(true)
-                .start()
-            val finished = process.waitFor(30, TimeUnit.MINUTES)
-            if (!finished) {
-                logger.warn { "Remote delete timed out after 30 minutes" }
-                process.destroyForcibly()
-                return false
-            }
-            process.exitValue() == 0
-        } catch (e: Exception) {
-            logger.error(e) { "Failed to delete remote directory $dirPath on $ip" }
-            false
-        }
+        echo("Dry run complete. No files or registry locations were changed.")
     }
 
     companion object {
