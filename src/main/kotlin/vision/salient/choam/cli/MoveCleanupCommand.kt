@@ -12,6 +12,7 @@ import vision.salient.choam.sync.MoveRegistryReconciler
 import vision.salient.choam.sync.PostTransferVerifier
 import vision.salient.choam.sync.QueueRunLock
 import vision.salient.choam.sync.SourceFingerprint
+import vision.salient.choam.sync.moveSourceParentKey
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -40,8 +41,9 @@ class MoveCleanupCommand : CliktCommand(
         if (!id.toString().equals(attemptId, ignoreCase = true)) {
             throw CliktError("Expected a cleanup attempt UUID.")
         }
+        val journal = MoveCleanupJournal()
         val attempt = try {
-            MoveCleanupJournal().findAttempt(id)
+            journal.findAttempt(id)
         } catch (_: SQLException) {
             throw CliktError("Could not read the local MOVE cleanup journal.")
         } ?: throw CliktError("No cleanup attempt found for $id.")
@@ -70,16 +72,24 @@ class MoveCleanupCommand : CliktCommand(
         echo("  Cleanup authorized: ${attempt.authorizedAt}")
         echo("  Recorded outcome: ${attempt.outcome ?: "PENDING"}")
         attempt.finishedAt?.let { echo("  Outcome recorded: $it") }
-        if (applyRegistry) reconcile(attempt)
+        if (applyRegistry) reconcile(journal, attempt)
     }
 
-    private fun reconcile(attempt: MoveCleanupJournal.Attempt) {
+    private fun reconcile(journal: MoveCleanupJournal, attempt: MoveCleanupJournal.Attempt) {
         val sourceMachine = attempt.registrySourceMachine
             ?: throw CliktError("This attempt has no recorded registry source authority.")
-        if (attempt.outcome != "REMOVAL_CONFIRMED" || attempt.finishedAt == null ||
-            !Files.notExists(Path.of(attempt.sourcePath), NOFOLLOW_LINKS)
-        ) {
-            throw CliktError("Registry replay requires confirmed removal and a currently absent source.")
+        val source = Path.of(attempt.sourcePath)
+        val interrupted = attempt.outcome == null && attempt.finishedAt == null
+        val recorded = attempt.outcome in setOf("REMOVAL_CONFIRMED", "ABSENCE_RECONCILED") && attempt.finishedAt != null
+        if (!recorded && !(interrupted && source.isAbsolute && attempt.sourceParentKey != null)) {
+            throw CliktError("Registry replay requires recorded removal or an interrupted attempt with source parent evidence.")
+        }
+        fun requireSourceAbsence() {
+            if (!Files.notExists(source, NOFOLLOW_LINKS) ||
+                (attempt.sourceParentKey != null && moveSourceParentKey(source) != attempt.sourceParentKey)
+            ) {
+                throw CliktError("Source absence could not be confirmed in the recorded parent directory.")
+            }
         }
         val config = ConfigResolver.resolve()
         val local = TargetResolver(config).findLocalMachine()
@@ -93,11 +103,22 @@ class MoveCleanupCommand : CliktCommand(
         val lock = QueueRunLock()
         if (!lock.tryAcquire()) throw CliktError("Another queue processor is active.")
         lock.use {
+            requireSourceAbsence()
             val route = NetworkDetector().detectBestRoute(local, remote)
             if (!PostTransferVerifier.verifySingleFile(
                     Path.of(attempt.sourcePath).toFile(), attempt.destinationPath, remote, route, fingerprint
                 )
             ) throw CliktError("Current destination bytes could not be verified.")
+            requireSourceAbsence()
+            if (interrupted) {
+                val reconciled = try {
+                    journal.reconcileInterruptedAbsence(attempt)
+                } catch (_: SQLException) {
+                    false
+                }
+                if (!reconciled) throw CliktError("Interrupted cleanup absence could not be recorded.")
+                echo("Recorded current source absence. The original unlink remains unconfirmed.")
+            }
             val result = MoveRegistryReconciler.reconcile(
                 Path.of(System.getProperty("user.home"), ".choam", "unified_registry.db"),
                 sourceMachine, attempt.sourcePath, remote.name, attempt.destinationPath, fingerprint

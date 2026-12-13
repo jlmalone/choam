@@ -70,6 +70,12 @@ canonical base32 raw CIDv1 derived from the same full-file SHA-256.
 UnixFS and other identifiers require separate evidence. Their rows are
 retained and reported as unresolved.
 
+`choam move-cleanup <attempt-id> --apply-registry` can reconcile an
+interrupted authorization after independently verifying the destination
+again and checking that the source is absent in its recorded parent.
+CHOAM records that observed absence separately from a confirmed unlink.
+Replay never removes a source file.
+
 ### Offline catalog maintenance
 
 `choam offline-catalog maintain /absolute/path/to/maintenance.json` runs the

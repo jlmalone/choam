@@ -1,7 +1,9 @@
 package vision.salient.choam.sync
 
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.SQLException
@@ -25,17 +27,18 @@ internal class MoveCleanupJournal(
         val authorizedAt: String,
         val outcome: String?,
         val finishedAt: String?,
-        val registrySourceMachine: String?
+        val registrySourceMachine: String?,
+        val sourceParentKey: String?
     )
 
     private fun readConnection(): Connection =
         DriverManager.getConnection("jdbc:sqlite:${database.toAbsolutePath().toUri()}?mode=ro")
 
-    private fun hasRegistrySourceColumn(connection: Connection): Boolean =
+    private fun hasColumn(connection: Connection, column: String): Boolean =
         connection.createStatement().use { statement ->
             statement.executeQuery("PRAGMA table_info(move_cleanup_attempts)").use { rows ->
                 while (rows.next()) {
-                    if (rows.getString("name") == "registry_source_machine") return true
+                    if (rows.getString("name") == column) return true
                 }
                 false
             }
@@ -49,12 +52,13 @@ internal class MoveCleanupJournal(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'move_cleanup_attempts'"
                 ).use { if (!it.next()) return null }
             }
-            val sourceMachine = if (hasRegistrySourceColumn(connection)) "registry_source_machine" else "NULL"
+            val sourceMachine = if (hasColumn(connection, "registry_source_machine")) "registry_source_machine" else "NULL"
+            val parentKey = if (hasColumn(connection, "source_parent_key")) "source_parent_key" else "NULL"
             connection.prepareStatement(
                 """
                 SELECT attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
                        source_sha256, destination_machine, destination_path, authorized_at, outcome, finished_at,
-                       $sourceMachine
+                       $sourceMachine, $parentKey
                 FROM move_cleanup_attempts WHERE attempt_id = ?
                 """.trimIndent()
             ).use { statement ->
@@ -65,7 +69,7 @@ internal class MoveCleanupJournal(
                         rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4),
                         rows.getLong(5), rows.getString(6), rows.getString(7), rows.getString(8),
                         rows.getString(9), rows.getString(10), rows.getString(11), rows.getString(12),
-                        rows.getString(13)
+                        rows.getString(13), rows.getString(14)
                     )
                 }
             }
@@ -94,18 +98,20 @@ internal class MoveCleanupJournal(
                         authorized_at TEXT NOT NULL,
                         outcome TEXT,
                         finished_at TEXT,
-                        registry_source_machine TEXT
+                        registry_source_machine TEXT,
+                        source_parent_key TEXT
                     )
                     """.trimIndent()
                 )
             }
-            if (!hasRegistrySourceColumn(connection)) {
+            for (column in listOf("registry_source_machine", "source_parent_key")) {
+                if (hasColumn(connection, column)) continue
                 try {
                     connection.createStatement().use {
-                        it.executeUpdate("ALTER TABLE move_cleanup_attempts ADD COLUMN registry_source_machine TEXT")
+                        it.executeUpdate("ALTER TABLE move_cleanup_attempts ADD COLUMN $column TEXT")
                     }
                 } catch (error: SQLException) {
-                    if (!hasRegistrySourceColumn(connection)) throw error
+                    if (!hasColumn(connection, column)) throw error
                 }
             }
             return connection
@@ -128,10 +134,10 @@ internal class MoveCleanupJournal(
                     statement.executeQuery().use { rows ->
                         if (!rows.next()) return null
                         val attempt = rows.getString(1)
-                        if (rows.getString(2) == "REMOVAL_CONFIRMED") {
-                            "Source absent after recorded removal. Inspect with choam move-cleanup $attempt."
-                        } else {
-                            "Source absent with unconfirmed removal. Inspect with choam move-cleanup $attempt."
+                        when (rows.getString(2)) {
+                            "REMOVAL_CONFIRMED" -> "Source absent after recorded removal. Inspect with choam move-cleanup $attempt."
+                            "ABSENCE_RECONCILED" -> "Source absence was reconciled after interruption. Inspect with choam move-cleanup $attempt."
+                            else -> "Source absent with unconfirmed removal. Inspect with choam move-cleanup $attempt."
                         }
                     }
                 }
@@ -150,6 +156,24 @@ internal class MoveCleanupJournal(
         }
     }
 
+    /** Records observed absence after an interruption, without attributing the original unlink. */
+    fun reconcileInterruptedAbsence(attempt: Attempt): Boolean {
+        val path = Path.of(attempt.sourcePath)
+        if (!path.isAbsolute || attempt.sourceParentKey == null || attempt.outcome != null) return false
+        return connection().use { connection ->
+            connection.prepareStatement("""
+                UPDATE move_cleanup_attempts SET outcome = 'ABSENCE_RECONCILED', finished_at = ?
+                WHERE attempt_id = ? AND outcome IS NULL AND source_parent_key = ?
+            """.trimIndent()).use { statement ->
+                statement.setString(1, Instant.now().toString())
+                statement.setString(2, attempt.id)
+                statement.setString(3, attempt.sourceParentKey)
+                Files.notExists(path, NOFOLLOW_LINKS) &&
+                    moveSourceParentKey(path) == attempt.sourceParentKey && statement.executeUpdate() == 1
+            }
+        }
+    }
+
     /** The caller must supply a freshly verified destination for this guarded fingerprint. */
     fun remove(
         guard: SourceGuard,
@@ -163,13 +187,15 @@ internal class MoveCleanupJournal(
         val fileKey = fingerprint.fileKey ?: return VerifyResult(false, "Missing cleanup source identity")
         val attempt = UUID.randomUUID().toString()
         try {
+            val sourceParentKey = moveSourceParentKey(Path.of(guard.sourcePath))
             connection().use { connection ->
                 connection.prepareStatement(
                     """
                     INSERT INTO move_cleanup_attempts
                         (attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
-                         source_sha256, destination_machine, destination_path, authorized_at, registry_source_machine)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         source_sha256, destination_machine, destination_path, authorized_at, registry_source_machine,
+                         source_parent_key)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """.trimIndent()
                 ).use { statement ->
                     statement.setString(1, attempt)
@@ -186,6 +212,7 @@ internal class MoveCleanupJournal(
                     statement.setString(9, destination)
                     statement.setString(10, Instant.now().toString())
                     statement.setString(11, registrySourceMachine)
+                    statement.setString(12, sourceParentKey)
                     check(statement.executeUpdate() == 1)
                 }
             }
@@ -210,4 +237,13 @@ internal class MoveCleanupJournal(
         }
         return removal
     }
+}
+
+internal fun moveSourceParentKey(source: Path): String? {
+    val parent = source.toAbsolutePath().normalize().parent ?: return null
+    return runCatching {
+        if (parent != parent.toRealPath()) return null
+        val attributes = Files.readAttributes(parent, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        attributes.fileKey()?.toString()?.takeIf { attributes.isDirectory }
+    }.getOrNull()
 }
