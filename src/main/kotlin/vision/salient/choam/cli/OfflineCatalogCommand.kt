@@ -408,6 +408,8 @@ private class PullCatalog : CliktCommand(name = "pull") {
             NOFOLLOW_LINKS,
         ).use { channel ->
             channel.lock().use {
+                val preparedIndex = stage.resolve("$root.prepared.$manifestDigest.db")
+                retireSupersededPreparation(stage, root, preparedIndex.fileName.toString())
                 val wanted = manifest.pages.map { pageName(root, it.digest) }.toSet()
                 Files.newDirectoryStream(stage, "$root.page.*.json").use { paths ->
                     paths.filter { it.fileName.toString() !in wanted }.forEach { Files.delete(it) }
@@ -433,7 +435,6 @@ private class PullCatalog : CliktCommand(name = "pull") {
                         available++
                     }
                 }
-                val preparedIndex = stage.resolve("$root.prepared.db")
                 val preparedPages = prepareCatalogPages(preparedIndex, stage, manifest, manifestDigest)
                 if (preparedPages < manifest.pages.size) {
                     throw CliktError(
@@ -445,6 +446,22 @@ private class PullCatalog : CliktCommand(name = "pull") {
                 Files.deleteIfExists(preparedIndex)
                 echo("Local index at revision ${manifest.revision}, received $totalBytes bytes (paged snapshot)")
             }
+        }
+    }
+}
+
+private fun retireSupersededPreparation(directory: Path, root: String, active: String) {
+    val prefix = "$root.prepared."
+    val activeFiles = setOf(active, "$active-journal")
+    Files.newDirectoryStream(directory, "$prefix*").use { files ->
+        for (file in files) {
+            val name = file.fileName.toString()
+            val databaseName = name.removeSuffix("-journal")
+            if (name in activeFiles || !databaseName.endsWith(".db")) continue
+            val digest = databaseName.removePrefix(prefix).removeSuffix(".db")
+            if ((databaseName == "$root.prepared.db" || digest.matches(sha256Pattern)) &&
+                Files.isRegularFile(file, NOFOLLOW_LINKS)
+            ) Files.deleteIfExists(file)
         }
     }
 }
@@ -465,15 +482,19 @@ private fun prepareCatalogPages(path: Path, directory: Path, manifest: PagedCata
         db.autoCommit = false
         val checkpoint = db.createStatement().use { statement ->
             statement.executeQuery("SELECT digest, pages, last_path FROM prepared_catalog WHERE id=1").use { row ->
-                if (row.next() && row.getString(1) == manifestDigest) row.getInt(2) to row.getString(3) else null
+                if (row.next()) {
+                    require(row.getString(1) == manifestDigest) { "Prepared catalog belongs to another manifest" }
+                    row.getInt(2) to row.getString(3)
+                } else null
             }
         }
         var pages = checkpoint?.first ?: 0
         var lastPath = checkpoint?.second
         if (checkpoint == null) {
             db.createStatement().use { statement ->
-                statement.executeUpdate("DELETE FROM incoming_locations")
-                statement.executeUpdate("DELETE FROM prepared_catalog")
+                statement.executeQuery("SELECT 1 FROM incoming_locations LIMIT 1").use {
+                    require(!it.next()) { "Prepared catalog rows have no checkpoint" }
+                }
             }
             db.prepareStatement("INSERT INTO prepared_catalog VALUES (1, ?, 0, NULL)").use {
                 it.setString(1, manifestDigest)
