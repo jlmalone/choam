@@ -14,6 +14,7 @@ import vision.salient.choam.sync.QueueRunLock
 import vision.salient.choam.sync.SourceFingerprint
 import vision.salient.choam.sync.moveSourceParentKey
 import vision.salient.choam.sync.moveCleanupStage
+import vision.salient.choam.sync.moveHostsOverlap
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -117,7 +118,7 @@ class MoveCleanupCommand : CliktCommand(
         val config = ConfigResolver.resolve()
         val local = TargetResolver(config).findLocalMachine()
         val remote = config.machines.values.distinct().singleOrNull { it.name == attempt.destinationMachine }
-        if (local == null || local.name != sourceMachine || remote == null || local == remote) {
+        if (local == null || local.name != sourceMachine || remote == null || moveHostsOverlap(local, remote)) {
             throw CliktError("Configured source or destination does not match the recorded attempt.")
         }
         val fingerprint = SourceFingerprint(
@@ -142,8 +143,11 @@ class MoveCleanupCommand : CliktCommand(
                 if (!reconciled) throw CliktError("Interrupted cleanup absence could not be recorded.")
                 echo("Recorded current source absence. The original unlink remains unconfirmed.")
             }
+            val registry = Path.of(System.getProperty("user.home"), ".choam", "unified_registry.db")
+            val observed = MoveRegistryReconciler.observeDestination(registry, remote.name, attempt.destinationPath, fingerprint)
+            if (!observed.passed) throw CliktError(observed.detail)
             val result = MoveRegistryReconciler.reconcile(
-                Path.of(System.getProperty("user.home"), ".choam", "unified_registry.db"),
+                registry,
                 sourceMachine, attempt.sourcePath, remote.name, attempt.destinationPath, fingerprint
             )
             if (!result.passed) throw CliktError(result.detail)

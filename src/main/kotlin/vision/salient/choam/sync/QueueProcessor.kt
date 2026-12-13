@@ -241,6 +241,10 @@ class QueueProcessor(
             failWithBackoff(entry, "Unknown machine")
             return SingleResult.FAILED
         }
+        if (entry.mode == TransferMode.MOVE && moveHostsOverlap(localMachine, remoteMachine)) {
+            failWithBackoff(entry, "MOVE requires distinct source and destination machine identities")
+            return SingleResult.FAILED
+        }
 
         val srcFile = File(entry.sourcePath)
         if (!srcFile.exists()) {
@@ -349,15 +353,13 @@ class QueueProcessor(
                     if (!PostTransferVerifier.verifySingleFile(file.toFile(), remoteFile, remoteMachine, route, fingerprint)) {
                         return VerifyResult(false, "Directory MOVE cleanup stopped after $removed files: destination evidence changed")
                     }
-                    val cleanup = journal.remove(
-                        fileGuard, remoteMachine.name, remoteFile, entry.id,
-                        registrySourceMachine = localMachine.name.takeUnless { entry.noCatalog }
+                    val cleanup = journal.removeAndReconcile(
+                        fileGuard, localMachine.name.takeUnless { entry.noCatalog }, remoteMachine.name, remoteFile, entry.id
                     )
-                    if (!cleanup.passed) {
-                        return VerifyResult(false, "Directory MOVE cleanup stopped after $removed files: ${cleanup.detail}")
-                    }
-                    if (!reconcileMoveRegistry(entry, localMachine, remoteMachine, fileGuard, remoteFile).passed) {
-                        registryPending++
+                    if (cleanup.registry?.passed == false) registryPending++
+                    if (!cleanup.removal.passed) {
+                        val registryDetail = cleanup.registry?.takeIf { !it.passed }?.let { "; registry pending: ${it.detail}" }.orEmpty()
+                        return VerifyResult(false, "Directory MOVE cleanup stopped after $removed files: ${cleanup.removal.detail}$registryDetail")
                     }
                     removed++
                 }
@@ -371,19 +373,6 @@ class QueueProcessor(
         }
     }
 
-    private fun reconcileMoveRegistry(
-        entry: TransferQueueEntry,
-        localMachine: MachineProfile,
-        remoteMachine: MachineProfile,
-        guard: SourceGuard,
-        remotePath: String
-    ): VerifyResult {
-        if (entry.noCatalog) return VerifyResult(true, "Catalog skipped")
-        return MoveRegistryReconciler.reconcile(
-            queue.receiptDatabasePath.resolveSibling("unified_registry.db"),
-            localMachine.name, guard.sourcePath, remoteMachine.name, remotePath, guard.fingerprint
-        )
-    }
 
     /** Process a single entry with the caller's source guard held. */
     private fun processSingleGuarded(
@@ -523,12 +512,13 @@ class QueueProcessor(
                             failWithBackoff(entry, reason)
                             return SingleResult.FAILED
                         }
-                        val cleanupCheck = MoveCleanupJournal(queue.receiptDatabasePath).remove(
-                            guard, remoteMachine.name, entry.destinationPath, entry.id
+                        val cleanup = MoveCleanupJournal(queue.receiptDatabasePath).removeAndReconcile(
+                            guard, localMachine.name.takeUnless { entry.noCatalog }, remoteMachine.name, entry.destinationPath, entry.id
                         )
-                        if (!cleanupCheck.passed) {
-                            echo("  ${entry.id}: ${cleanupCheck.detail}")
-                            failWithBackoff(entry, "[SG_VERIFY] ${cleanupCheck.detail}")
+                        cleanup.registry?.takeUnless { it.passed }?.let { echo("  ${entry.id}: registry pending: ${it.detail}") }
+                        if (!cleanup.removal.passed) {
+                            echo("  ${entry.id}: ${cleanup.removal.detail}")
+                            failWithBackoff(entry, "[SG_VERIFY] ${cleanup.removal.detail}")
                             return SingleResult.FAILED
                         }
                         authoritativeComparison = true
@@ -732,12 +722,13 @@ class QueueProcessor(
                         srcFile, entry.destinationPath, remoteMachine, route, guard.fingerprint
                     )
                     if (verified) {
-                        val cleanupCheck = MoveCleanupJournal(queue.receiptDatabasePath).remove(
-                            guard, remoteMachine.name, entry.destinationPath, entry.id
+                        val cleanup = MoveCleanupJournal(queue.receiptDatabasePath).removeAndReconcile(
+                            guard, localMachine.name.takeUnless { entry.noCatalog }, remoteMachine.name, entry.destinationPath, entry.id
                         )
-                        if (!cleanupCheck.passed) {
-                            echo("  ${entry.id}: ${cleanupCheck.detail}")
-                            failWithBackoff(entry, "[SG_VERIFY] ${cleanupCheck.detail}", bytes)
+                        cleanup.registry?.takeUnless { it.passed }?.let { echo("  ${entry.id}: registry pending: ${it.detail}") }
+                        if (!cleanup.removal.passed) {
+                            echo("  ${entry.id}: ${cleanup.removal.detail}")
+                            failWithBackoff(entry, "[SG_VERIFY] ${cleanup.removal.detail}", bytes)
                             return SingleResult.FAILED
                         }
                         echo("  ${entry.id}: moved ${srcFile.name} (SHA-256 verified, source guarded)")

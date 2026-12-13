@@ -206,6 +206,10 @@ class SendCommand : CliktCommand(
             echo("Cannot determine local machine. Check config hostname.")
             exitProcess(1)
         }
+        if (move && moveHostsOverlap(localMachine, remoteMachine)) {
+            echo("MOVE requires distinct source and destination machine identities.")
+            exitProcess(1)
+        }
 
         val route = networkDetector.detectBestRoute(localMachine, remoteMachine)
         val connectivity = networkDetector.testConnectivity(route)
@@ -236,7 +240,7 @@ class SendCommand : CliktCommand(
                     exitProcess(1)
                 }
 
-                if (preflight.hasConflicts && backup) {
+                if (preflight.hasConflicts && backup && !dryRun) {
                     echo("\n  Backing up ${preflight.conflictFiles.size} conflicting remote file(s)...")
                     val backed = SendPreflight.backupRemoteFiles(
                         preflight.conflictFiles, remoteMachine, route, requireTrustedHost = move
@@ -252,8 +256,9 @@ class SendCommand : CliktCommand(
                     echo("\n  \u001b[33m--force: overwriting ${preflight.conflictFiles.size} conflicting file(s)\u001b[0m")
                 }
 
-                // Filter out IDENTICAL files — no point re-sending them
-                if (preflight.identicalFiles.isNotEmpty()) {
+                // A MOVE still needs fresh verification and guarded cleanup when
+                // the destination already has the bytes.
+                if (!move && preflight.identicalFiles.isNotEmpty()) {
                     val identicalPaths = preflight.identicalFiles.map { it.localPath }.toSet()
                     filesToSend = expandedSources.filter { it !in identicalPaths }
                     echo("  Skipping ${identicalPaths.size} identical file(s).")
@@ -398,7 +403,7 @@ class SendCommand : CliktCommand(
                             continue
                         }
 
-                        if (!dryRun && !noCatalog) {
+                        if (!dryRun && !noCatalog && !move) {
                             registerWithSietch(src, remoteMachine, destPath, route)
                         }
 
@@ -419,9 +424,12 @@ class SendCommand : CliktCommand(
                                 srcFile, destPath, remoteMachine, route, guard.fingerprint
                             )
                             if (verified) {
-                                val cleanupCheck = MoveCleanupJournal().remove(guard, remoteMachine.name, destPath)
-                                if (!cleanupCheck.passed) {
-                                    echo("  ${cleanupCheck.detail}")
+                                val cleanup = MoveCleanupJournal().removeAndReconcile(
+                                    guard, localMachine.name.takeUnless { noCatalog }, remoteMachine.name, destPath
+                                )
+                                cleanup.registry?.takeUnless { it.passed }?.let { echo("  Registry pending: ${it.detail}") }
+                                if (!cleanup.removal.passed) {
+                                    echo("  ${cleanup.removal.detail}")
                                     errors++
                                     continue
                                 }

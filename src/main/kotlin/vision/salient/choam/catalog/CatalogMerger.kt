@@ -54,6 +54,25 @@ data class MergeResult(
  * - Recovering from a registry corruption by merging a backup
  */
 object CatalogMerger {
+    internal fun ensureUnifiedSchema(connection: Connection) {
+        connection.createStatement().use { statement ->
+            statement.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS content_locations (
+                    cid TEXT NOT NULL,
+                    machine_name TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    file_size INTEGER,
+                    verified_at TEXT,
+                    registered_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    last_synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    PRIMARY KEY (cid, machine_name, file_path)
+                )
+            """)
+            statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ucl_machine ON content_locations(machine_name)")
+            statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ucl_cid ON content_locations(cid)")
+            statement.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ucl_machine_path ON content_locations(machine_name, file_path)")
+        }
+    }
 
     /**
      * Merge a source registry into a target registry with conflict tracking.
@@ -85,23 +104,8 @@ object CatalogMerger {
         val ts = targetConn.createStatement()
         ts.executeUpdate("PRAGMA journal_mode=WAL")
         ts.executeUpdate("PRAGMA synchronous=NORMAL")
-        ts.executeUpdate("""
-            CREATE TABLE IF NOT EXISTS content_locations (
-                cid TEXT NOT NULL,
-                machine_name TEXT NOT NULL,
-                file_path TEXT NOT NULL,
-                file_size INTEGER,
-                verified_at TEXT,
-                registered_at TEXT NOT NULL DEFAULT (datetime('now')),
-                last_synced_at TEXT NOT NULL DEFAULT (datetime('now')),
-                PRIMARY KEY (cid, machine_name, file_path)
-            )
-        """)
-        ts.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ucl_machine ON content_locations(machine_name)")
-        ts.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ucl_cid ON content_locations(cid)")
-        // Index for conflict detection: same machine + path, different CID
-        ts.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ucl_machine_path ON content_locations(machine_name, file_path)")
         ts.close()
+        ensureUnifiedSchema(targetConn)
 
         val sourceConn = DriverManager.getConnection("jdbc:sqlite:$sourceDbPath")
         sourceConn.createStatement().executeUpdate("PRAGMA query_only=ON")

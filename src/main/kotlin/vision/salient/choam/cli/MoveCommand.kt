@@ -22,6 +22,7 @@ import vision.salient.choam.sync.TransferQueueEntry
 import vision.salient.choam.sync.TransferQueueStore
 import vision.salient.choam.sync.alwaysExcludedRsyncPatterns
 import vision.salient.choam.sync.DirectoryMoveExclusions
+import vision.salient.choam.sync.moveHostsOverlap
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.file.Files
@@ -82,7 +83,7 @@ class MoveCommand : CliktCommand(
             throw CliktError("Target machine '$to' not found.")
         }
 
-        if (from == to || sourceMachine == targetMachine) {
+        if (from == to || moveHostsOverlap(sourceMachine, targetMachine)) {
             throw CliktError("Source and target machines are the same.")
         }
 

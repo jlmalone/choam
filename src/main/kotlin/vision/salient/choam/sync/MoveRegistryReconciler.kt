@@ -1,6 +1,7 @@
 package vision.salient.choam.sync
 
 import vision.salient.sietch.core.ipfs.RawCid
+import vision.salient.choam.catalog.CatalogMerger
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -11,6 +12,66 @@ import java.util.HexFormat
 /** Reconcile only registry identities established by the verified whole-file digest. */
 internal object MoveRegistryReconciler {
     private val digestFormat = Regex("[0-9a-f]{64}")
+
+    /** Record a freshly verified destination even if source cleanup later fails. */
+    fun observeDestination(
+        registry: Path, destinationMachine: String, destinationPath: String, fingerprint: SourceFingerprint,
+    ): VerifyResult {
+        val digest = fingerprint.sha256?.takeIf(digestFormat::matches)
+            ?: return VerifyResult(false, "Registry requires a verified SHA-256 digest")
+        val sha256 = "sha256:$digest"
+        val rawCid = RawCid.fromSha256(HexFormat.of().parseHex(digest))
+        return try {
+            val create = Files.notExists(registry, NOFOLLOW_LINKS)
+            if (create) Files.createDirectories(registry.toAbsolutePath().parent)
+            val mode = if (create) "rwc" else "rw"
+            val database = "jdbc:sqlite:${registry.toAbsolutePath().toUri()}?mode=$mode"
+            DriverManager.getConnection(database).use { connection ->
+                connection.createStatement().use { it.execute("PRAGMA busy_timeout=5000") }
+                if (create) CatalogMerger.ensureUnifiedSchema(connection)
+                val syncColumn = syncColumn(connection)
+                val changed = connection.prepareStatement("""
+                    INSERT INTO content_locations
+                        (cid, machine_name, file_path, file_size, verified_at${syncColumn.column})
+                    SELECT ?, ?, ?, ?, datetime('now')${syncColumn.value}
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM content_locations WHERE machine_name = ? AND file_path = ?
+                          AND (cid NOT IN (?, ?) OR (file_size IS NOT NULL AND file_size <> ?))
+                    )
+                    ON CONFLICT(cid, machine_name, file_path) DO UPDATE SET
+                        file_size = excluded.file_size, verified_at = excluded.verified_at${syncColumn.update}
+                """.trimIndent()).use { statement ->
+                    statement.setString(1, sha256)
+                    statement.setString(2, destinationMachine)
+                    statement.setString(3, destinationPath)
+                    statement.setLong(4, fingerprint.size)
+                    statement.setString(5, destinationMachine)
+                    statement.setString(6, destinationPath)
+                    statement.setString(7, sha256)
+                    statement.setString(8, rawCid)
+                    statement.setLong(9, fingerprint.size)
+                    statement.executeUpdate()
+                }
+                if (changed == 1) VerifyResult(true, "Verified destination location recorded")
+                else VerifyResult(false, "Destination registry location has conflicting evidence")
+            }
+        } catch (_: Exception) {
+            VerifyResult(false, "Verified destination location could not be recorded")
+        }
+    }
+
+    private data class SyncColumn(val column: String = "", val value: String = "", val update: String = "")
+
+    private fun syncColumn(connection: Connection): SyncColumn = connection.createStatement().use { statement ->
+        statement.executeQuery("PRAGMA table_info(content_locations)").use { rows ->
+            while (rows.next()) {
+                if (rows.getString("name") == "last_synced_at") {
+                    return SyncColumn(", last_synced_at", ", datetime('now')", ", last_synced_at = excluded.last_synced_at")
+                }
+            }
+            SyncColumn()
+        }
+    }
 
     fun reconcile(
         registry: Path,
@@ -23,7 +84,7 @@ internal object MoveRegistryReconciler {
         if (sourceMachine == destinationMachine && sourcePath == destinationPath) {
             return VerifyResult(false, "Source and destination refer to the same registry location")
         }
-        if (Files.notExists(registry, NOFOLLOW_LINKS)) return VerifyResult(true, "No unified registry")
+        if (Files.notExists(registry, NOFOLLOW_LINKS)) return VerifyResult(false, "No unified registry")
         val digest = fingerprint.sha256?.takeIf(digestFormat::matches)
             ?: return VerifyResult(false, "Registry requires a verified SHA-256 digest")
         val sha256 = "sha256:$digest"
@@ -54,16 +115,16 @@ internal object MoveRegistryReconciler {
                 }
                 if (destinationConflict) return VerifyResult(false, "Destination registry location has conflicting evidence")
 
+                val syncColumn = syncColumn(connection)
                 val copied = connection.prepareStatement("""
                     INSERT INTO content_locations
-                        (cid, machine_name, file_path, file_size, verified_at, registered_at, last_synced_at)
-                    SELECT cid, ?, ?, ?, datetime('now'), registered_at, datetime('now')
+                        (cid, machine_name, file_path, file_size, verified_at, registered_at${syncColumn.column})
+                    SELECT cid, ?, ?, ?, datetime('now'), registered_at${syncColumn.value}
                     FROM content_locations
                     WHERE machine_name = ? AND file_path = ? AND cid IN (?, ?)
                       AND (file_size IS NULL OR file_size = ?)
                     ON CONFLICT(cid, machine_name, file_path) DO UPDATE SET
-                        file_size = excluded.file_size, verified_at = excluded.verified_at,
-                        last_synced_at = excluded.last_synced_at
+                        file_size = excluded.file_size, verified_at = excluded.verified_at${syncColumn.update}
                 """.trimIndent()).use { statement ->
                     statement.setString(1, destinationMachine)
                     statement.setString(2, destinationPath)

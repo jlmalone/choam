@@ -1,5 +1,6 @@
 package vision.salient.choam.sync
 
+import vision.salient.choam.config.MachineProfile
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -256,6 +257,29 @@ internal class MoveCleanupJournal(
         attributes.fileKey()?.toString()?.takeIf { attributes.isRegularFile }
     }.getOrNull()
 
+    data class CleanupResult(val removal: VerifyResult, val registry: VerifyResult?)
+
+    /** The caller has freshly verified the exact destination. Keep registry evidence separate from removal. */
+    fun removeAndReconcile(
+        guard: SourceGuard, sourceMachine: String?, destinationMachine: String, destinationPath: String,
+        queueEntryId: String? = null,
+    ): CleanupResult {
+        val destination = if (destinationPath.endsWith("/")) {
+            destinationPath + Path.of(guard.sourcePath).fileName
+        } else destinationPath
+        val registry = database.resolveSibling("unified_registry.db")
+        val observed = sourceMachine?.let {
+            MoveRegistryReconciler.observeDestination(registry, destinationMachine, destination, guard.fingerprint)
+        }
+        val removal = remove(guard, destinationMachine, destination, queueEntryId, sourceMachine)
+        val registryResult = if (removal.passed && sourceMachine != null) {
+            MoveRegistryReconciler.reconcile(
+                registry, sourceMachine, guard.sourcePath, destinationMachine, destination, guard.fingerprint
+            )
+        } else observed
+        return CleanupResult(removal, registryResult)
+    }
+
     /** The caller must supply a freshly verified destination for this guarded fingerprint. */
     fun remove(
         guard: SourceGuard,
@@ -325,6 +349,11 @@ internal class MoveCleanupJournal(
         return removal
     }
 }
+
+internal fun moveHostsOverlap(source: MachineProfile, destination: MachineProfile): Boolean =
+    source == destination || source.name == destination.name ||
+        (source.hostname.isNotBlank() && source.hostname.trimEnd('.').equals(destination.hostname.trimEnd('.'), ignoreCase = true)) ||
+        (source.tailscaleIp?.isNotBlank() == true && source.tailscaleIp == destination.tailscaleIp)
 
 internal fun moveCleanupStage(source: Path, attemptId: String): Path =
     source.toAbsolutePath().normalize().parent.resolve(".choam-move-$attemptId").resolve("source")
