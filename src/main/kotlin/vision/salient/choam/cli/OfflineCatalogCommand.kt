@@ -629,6 +629,9 @@ private fun applyLocationChanges(db: Connection, delta: CatalogDelta): Int {
         INSERT INTO offline_locations VALUES (?,?,?,?,?,?)
         ON CONFLICT(origin, root, path) DO UPDATE SET
         sha256=excluded.sha256, size=excluded.size, verified_at=excluded.verified_at
+        WHERE offline_locations.sha256 <> excluded.sha256
+           OR offline_locations.size <> excluded.size
+           OR offline_locations.verified_at <> excluded.verified_at
     """.trimIndent()).use {
         for (file in delta.changed) {
             it.setString(1, delta.origin)
@@ -673,6 +676,7 @@ private fun activateSnapshot(
     DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
         db.createStatement().use {
             it.execute("PRAGMA busy_timeout=3000")
+            it.execute("PRAGMA temp_store=FILE")
             it.execute("BEGIN IMMEDIATE")
         }
         try {
@@ -709,20 +713,21 @@ private fun activateSnapshot(
                     }
                 }
             }
-            db.prepareStatement("DELETE FROM offline_locations WHERE origin=? AND root=?").use {
-                it.setString(1, snapshot.origin)
-                it.setString(2, snapshot.root)
-                it.executeUpdate()
+            db.createStatement().use { statement ->
+                statement.execute("""
+                    CREATE TEMP TABLE incoming_locations (
+                        path TEXT PRIMARY KEY, sha256 TEXT NOT NULL,
+                        size INTEGER NOT NULL, verified_at TEXT NOT NULL
+                    ) WITHOUT ROWID
+                """.trimIndent())
             }
-            db.prepareStatement("INSERT INTO offline_locations VALUES (?,?,?,?,?,?)").use {
+            db.prepareStatement("INSERT INTO incoming_locations VALUES (?,?,?,?)").use {
                 var inserted = 0
                 for (file in locations) {
-                    it.setString(1, snapshot.origin)
-                    it.setString(2, snapshot.root)
-                    it.setString(3, file.path)
-                    it.setString(4, file.sha256)
-                    it.setLong(5, file.size)
-                    it.setString(6, file.verifiedAt)
+                    it.setString(1, file.path)
+                    it.setString(2, file.sha256)
+                    it.setLong(3, file.size)
+                    it.setString(4, file.verifiedAt)
                     it.addBatch()
                     inserted++
                     if (inserted % 512 == 0) {
@@ -732,6 +737,27 @@ private fun activateSnapshot(
                 }
                 require(inserted == expectedCount) { "Catalog location count did not match manifest" }
                 if (inserted % 512 != 0) it.executeBatch()
+            }
+            db.prepareStatement("""
+                DELETE FROM offline_locations WHERE origin=? AND root=?
+                  AND NOT EXISTS (SELECT 1 FROM incoming_locations WHERE incoming_locations.path=offline_locations.path)
+            """.trimIndent()).use {
+                it.setString(1, snapshot.origin)
+                it.setString(2, snapshot.root)
+                it.executeUpdate()
+            }
+            db.prepareStatement("""
+                INSERT INTO offline_locations(origin, root, path, sha256, size, verified_at)
+                SELECT ?, ?, path, sha256, size, verified_at FROM incoming_locations WHERE 1
+                ON CONFLICT(origin, root, path) DO UPDATE SET
+                    sha256=excluded.sha256, size=excluded.size, verified_at=excluded.verified_at
+                WHERE offline_locations.sha256 <> excluded.sha256
+                   OR offline_locations.size <> excluded.size
+                   OR offline_locations.verified_at <> excluded.verified_at
+            """.trimIndent()).use {
+                it.setString(1, snapshot.origin)
+                it.setString(2, snapshot.root)
+                it.executeUpdate()
             }
             db.prepareStatement("INSERT OR REPLACE INTO offline_roots VALUES (?,?,?,?,?,?,?)").use {
                 it.setString(1, snapshot.origin)
