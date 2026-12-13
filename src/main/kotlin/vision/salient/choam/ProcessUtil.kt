@@ -1,6 +1,7 @@
 package vision.salient.choam
 
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Outcome of a bounded external process run.
@@ -12,10 +13,11 @@ import java.util.concurrent.TimeUnit
 data class BoundedResult(
     val exitCode: Int,
     val output: String,
-    val timedOut: Boolean
+    val timedOut: Boolean,
+    val outputComplete: Boolean = true,
 ) {
     /** True only when the process finished on its own with a zero exit code. */
-    val ok: Boolean get() = !timedOut && exitCode == 0
+    val ok: Boolean get() = !timedOut && outputComplete && exitCode == 0
 }
 
 /**
@@ -43,10 +45,10 @@ fun runBounded(
 ): BoundedResult {
     val process = ProcessBuilder(cmd).redirectErrorStream(true).start()
 
-    val out = StringBuilder()
+    val out = AtomicReference<String?>()
     val reader = Thread {
         try {
-            process.inputStream.bufferedReader().use { r -> out.append(r.readText()) }
+            out.set(process.inputStream.bufferedReader().use { it.readText() })
         } catch (_: Exception) { /* pipe closed on kill — expected */ }
     }.apply { isDaemon = true; name = "runBounded-reader"; start() }
 
@@ -69,11 +71,12 @@ fun runBounded(
         process.destroyForcibly()
         try { process.waitFor(5, TimeUnit.SECONDS) } catch (_: Exception) {}
         reader.join(2000)
-        return BoundedResult(exitCode = -1, output = out.toString(), timedOut = true)
+        return BoundedResult(exitCode = -1, output = out.get().orEmpty(), timedOut = true, outputComplete = false)
     }
 
     reader.join(2000)
-    return BoundedResult(exitCode = process.exitValue(), output = out.toString(), timedOut = false)
+    val output = out.get()
+    return BoundedResult(process.exitValue(), output.orEmpty(), timedOut = false, outputComplete = output != null)
 }
 
 /**

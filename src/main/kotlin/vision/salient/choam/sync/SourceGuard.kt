@@ -1,6 +1,7 @@
 package vision.salient.choam.sync
 
 import mu.KotlinLogging
+import vision.salient.choam.runBounded
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -122,12 +123,12 @@ class SourceGuard private constructor(
             if (existingPaths.isEmpty()) return
 
             try {
-                val process = ProcessBuilder("lsof", *existingPaths.toTypedArray())
-                    .redirectErrorStream(true)
-                    .start()
-
-                val output = process.inputStream.bufferedReader().readText()
-                val exitCode = process.waitFor()
+                val result = runBounded(listOf("lsof") + existingPaths, timeoutSeconds = 15)
+                if (result.timedOut || !result.outputComplete) {
+                    throw SourceGuardException("$phase: lsof did not finish with complete output")
+                }
+                val output = result.output
+                val exitCode = result.exitCode
 
                 if (requireComplete) {
                     val noOpen = existingPaths.map { "lsof: no file use located: $it" }.toSet()
