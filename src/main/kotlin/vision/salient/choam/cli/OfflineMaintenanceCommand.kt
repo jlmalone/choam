@@ -166,7 +166,13 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 val enrollment = config.enrollmentPaths[position]
                 val continuing = config.continuationScanSeconds != null && enrollment in continuations
                 val scanStatus = if (enrollment in pendingPublications) 0 else {
-                    scanRoot(config, position, deadline, continuing, firstInCycle = offset == 0, extendedSeconds = extended) { finished, timeLimitedContinuation ->
+                    if (extended != null) {
+                        // Consume this attempt before launch, including when the worker is interrupted.
+                        val updated = extendedCandidates - enrollment
+                        writeMaintenanceState(extendedPath, Json.encodeToString(updated))
+                        extendedCandidates = updated
+                    }
+                    scanRoot(config, position, deadline, continuing, firstInCycle = offset == 0, extendedSeconds = extended) { finished, ordinaryContinuationTimedOut ->
                         // Record the successful scan before clearing its continuation.
                         if (finished == 0) {
                             val updated = pendingPublications + enrollment
@@ -187,7 +193,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                         if (config.extendedContinuationSeconds != null) {
                             val updated = when {
                                 finished == 0 -> extendedCandidates - enrollment
-                                finished == CATALOG_DEFERRED_STATUS && timeLimitedContinuation -> extendedCandidates + enrollment
+                                finished == CATALOG_DEFERRED_STATUS && ordinaryContinuationTimedOut -> extendedCandidates + enrollment
                                 finished == CATALOG_DEFERRED_STATUS -> extendedCandidates - enrollment
                                 else -> extendedCandidates
                             }
@@ -309,12 +315,13 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             "--max-entries", config.maxEntries.toString(), "--max-hash-bytes", config.maxHashBytes.toString(),
             enrollment,
         )
+        val ordinaryContinuation = continuing && extendedSeconds == null
         val status = stage("scan ${position + 1}", scan, scanSeconds + SCAN_EXIT_ALLOWANCE_SECONDS, scanDeadline,
             classifyScanDeferrals = config.extendedContinuationSeconds != null,
-            onStoppedTimeout = { scanFinished(CATALOG_DEFERRED_STATUS, continuing) },
+            onStoppedTimeout = { scanFinished(CATALOG_DEFERRED_STATUS, ordinaryContinuation) },
             onExit = { exit ->
                 val timeLimited = exit == SIETCH_TIME_DEFERRED_STATUS
-                scanFinished(if (timeLimited) CATALOG_DEFERRED_STATUS else exit, continuing && timeLimited)
+                scanFinished(if (timeLimited) CATALOG_DEFERRED_STATUS else exit, ordinaryContinuation && timeLimited)
             })
         return if (status == SIETCH_TIME_DEFERRED_STATUS) CATALOG_DEFERRED_STATUS else status
     }

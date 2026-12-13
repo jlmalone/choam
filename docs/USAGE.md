@@ -256,6 +256,9 @@ roots and peers keep their turns, and their normal time limits still apply.
 Set the Infrastructure Agent job timeout above the extended allowance plus
 `publishSeconds` plus 14 seconds, with room for scheduler startup. The
 entry and hash budgets still apply.
+Each time-limited ordinary continuation allows one extended attempt. An
+interrupted extended attempt returns the root to ordinary continuation on
+its next turn.
 
 Set `activationRetrySeconds` to allow a longer local-only retry for a fully
 prepared peer catalog. It must be between 34 and `totalSeconds`, and includes
