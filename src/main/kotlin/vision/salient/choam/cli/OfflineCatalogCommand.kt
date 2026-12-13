@@ -530,6 +530,7 @@ private fun activateDelta(path: Path, delta: CatalogDelta): Int {
                 require(!current.withdrawn && current.revision == delta.baseRevision && current.digest == delta.baseDigest) {
                     "Delta base revision or digest does not match"
                 }
+                ensurePathSearchIndex(db)
                 applyLocationChanges(db, delta)
             }
             db.createStatement().use { it.execute("COMMIT") }
@@ -539,6 +540,54 @@ private fun activateDelta(path: Path, delta: CatalogDelta): Int {
                 .exceptionOrNull()?.let(failure::addSuppressed)
             throw failure
         }
+    }
+}
+
+private fun ensurePathSearchIndex(db: Connection) {
+    db.createStatement().use { sql ->
+        val exists = sql.executeQuery("SELECT 1 FROM sqlite_master WHERE name='offline_path_fts'").use { it.next() }
+        if (exists) return
+        // Explicit IDs remain stable even when SQLite repacks offline_locations.
+        sql.execute("""
+            CREATE TABLE offline_path_keys (
+                id INTEGER PRIMARY KEY, origin TEXT NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL,
+                UNIQUE(origin, root, path)
+            )
+        """.trimIndent())
+        sql.execute("INSERT INTO offline_path_keys(origin, root, path) SELECT origin, root, path FROM offline_locations")
+        sql.execute("""
+            CREATE VIRTUAL TABLE offline_path_fts USING fts5(
+                path, content='offline_path_keys', content_rowid='id', tokenize='trigram'
+            )
+        """.trimIndent())
+        sql.execute("INSERT INTO offline_path_fts(offline_path_fts) VALUES ('rebuild')")
+        sql.execute("""
+            CREATE TRIGGER offline_path_insert AFTER INSERT ON offline_locations BEGIN
+                INSERT INTO offline_path_keys(origin, root, path) VALUES(new.origin, new.root, new.path);
+                INSERT INTO offline_path_fts(rowid, path) VALUES(last_insert_rowid(), new.path);
+            END
+        """.trimIndent())
+        sql.execute("""
+            CREATE TRIGGER offline_path_delete AFTER DELETE ON offline_locations BEGIN
+                INSERT INTO offline_path_fts(offline_path_fts, rowid, path)
+                SELECT 'delete', id, path FROM offline_path_keys
+                WHERE origin=old.origin AND root=old.root AND path=old.path;
+                DELETE FROM offline_path_keys WHERE origin=old.origin AND root=old.root AND path=old.path;
+            END
+        """.trimIndent())
+        sql.execute("""
+            CREATE TRIGGER offline_path_update AFTER UPDATE OF origin, root, path ON offline_locations
+            WHEN old.origin<>new.origin OR old.root<>new.root OR old.path<>new.path
+            BEGIN
+                INSERT INTO offline_path_fts(offline_path_fts, rowid, path)
+                SELECT 'delete', id, path FROM offline_path_keys
+                WHERE origin=old.origin AND root=old.root AND path=old.path;
+                UPDATE offline_path_keys SET origin=new.origin, root=new.root, path=new.path
+                WHERE origin=old.origin AND root=old.root AND path=old.path;
+                INSERT INTO offline_path_fts(rowid, path)
+                SELECT id, path FROM offline_path_keys WHERE origin=new.origin AND root=new.root AND path=new.path;
+            END
+        """.trimIndent())
     }
 }
 
@@ -620,6 +669,7 @@ private fun activateSnapshot(
                 """.trimIndent())
                 it.execute("CREATE INDEX IF NOT EXISTS offline_locations_content ON offline_locations(sha256)")
             }
+            ensurePathSearchIndex(db)
             db.prepareStatement("SELECT revision, digest, withdrawn FROM offline_roots WHERE origin=? AND root=?").use {
                 it.setString(1, snapshot.origin)
                 it.setString(2, snapshot.root)
