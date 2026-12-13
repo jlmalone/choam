@@ -538,10 +538,10 @@ internal fun moveCleanupSourceAbsent(
     source: Path, attemptId: String, sourceParentKey: String?, stageParentKey: String?,
 ): Boolean {
     val staged = moveCleanupStage(source, attemptId)
-    return Files.notExists(source, NOFOLLOW_LINKS) && Files.notExists(staged, NOFOLLOW_LINKS) &&
-        (sourceParentKey == null || moveSourceParentKey(source) == sourceParentKey) &&
-        (stageParentKey == null || Files.notExists(staged.parent, NOFOLLOW_LINKS) ||
-            moveSourceParentKey(staged) == stageParentKey)
+    return sourceParentKey != null && Files.notExists(source, NOFOLLOW_LINKS) &&
+        Files.notExists(staged, NOFOLLOW_LINKS) && moveSourceParentKey(source) == sourceParentKey &&
+        (Files.notExists(staged.parent, NOFOLLOW_LINKS) ||
+            stageParentKey != null && moveSourceParentKey(staged) == stageParentKey)
 }
 
 internal fun moveSourceParentKey(source: Path): String? {

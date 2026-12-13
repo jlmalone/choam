@@ -142,6 +142,7 @@ class MoveCleanupCommand : CliktCommand(
         if (!recorded && !unconfirmed && !(interrupted && source.isAbsolute && attempt.sourceParentKey != null)) {
             throw CliktError("Registry replay requires a recorded cleanup outcome or an interrupted attempt with source parent evidence.")
         }
+        val destinationOnly = unconfirmed || attempt.sourceParentKey == null
         fun requireSourceAbsence() {
             if (!moveCleanupSourceAbsent(source, attempt.id, attempt.sourceParentKey, attempt.stageParentKey)) {
                 throw CliktError("The original and staged source must both be absent, and any remaining parent directories must match the receipt.")
@@ -162,13 +163,13 @@ class MoveCleanupCommand : CliktCommand(
             if (journal.findAttempt(UUID.fromString(attempt.id)) != attempt) {
                 throw CliktError("The cleanup receipt changed. Inspect the current receipt before retrying.")
             }
-            if (!unconfirmed) requireSourceAbsence()
+            if (!destinationOnly) requireSourceAbsence()
             val route = NetworkDetector().detectBestRoute(local, remote)
             if (!PostTransferVerifier.verifySingleFile(
                     Path.of(attempt.sourcePath).toFile(), attempt.destinationPath, remote, route, fingerprint
                 )
             ) throw CliktError("Current destination bytes could not be verified.")
-            if (!unconfirmed) requireSourceAbsence()
+            if (!destinationOnly) requireSourceAbsence()
             if (interrupted) {
                 val reconciled = try {
                     journal.reconcileInterruptedAbsence(attempt)
@@ -182,10 +183,12 @@ class MoveCleanupCommand : CliktCommand(
             val unixFsCid = attempt.unixFsCid?.takeIf(MoveUnixFsProof::accepts)
             val observed = MoveRegistryReconciler.observeDestination(registry, remote.name, attempt.destinationPath, fingerprint, unixFsCid)
             if (!observed.passed) throw CliktError(observed.detail)
-            if (unconfirmed) {
-                echo("Verified destination location recorded. Source location retained because removal was unconfirmed.")
+            if (destinationOnly) {
+                val reason = if (unconfirmed) "removal was unconfirmed" else "the receipt has no source parent identity"
+                echo("Verified destination location recorded. Source location retained because $reason.")
                 return
             }
+            requireSourceAbsence()
             val reconciliation = MoveRegistryReconciler.reconcile(
                 registry,
                 sourceMachine, attempt.sourcePath, remote.name, attempt.destinationPath, fingerprint, unixFsCid
