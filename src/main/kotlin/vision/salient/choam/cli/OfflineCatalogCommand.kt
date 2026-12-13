@@ -23,6 +23,7 @@ import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
 import java.sql.Connection
 import java.sql.DriverManager
+import java.sql.SQLException
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -121,10 +122,16 @@ private class PublishCatalog : CliktCommand(name = "publish") {
         checkUuid(scope.rootId)
         val observationPath = enrollmentPath.parent.resolve(scope.rootId).resolve("observation.json")
         val observationIdentity = catalogObservationIdentity(observationPath)
-        openCatalogObservation(observationPath).use { local ->
-            val summary = ObservationSummary(local.originId, local.rootId, local.revision, local.observedAt, local.count)
-            publish(local, scope, observationPath, observationIdentity,
-                if (withdraw) null else readPublishedObservationValidation(observationPath, summary))
+        try {
+            openCatalogObservation(observationPath).use { local ->
+                val summary = ObservationSummary(local.originId, local.rootId, local.revision, local.observedAt, local.count)
+                publish(local, scope, observationPath, observationIdentity,
+                    if (withdraw) null else readPublishedObservationValidation(observationPath, summary))
+            }
+        } catch (failure: SQLException) {
+            // Match the primary SQLite result code, including extended busy/locked results.
+            if (failure.errorCode and 0xff !in setOf(5, 6)) throw failure
+            throw CliktError("Catalog index is busy. Publication deferred.", statusCode = CATALOG_DEFERRED_STATUS)
         }
     }
 
