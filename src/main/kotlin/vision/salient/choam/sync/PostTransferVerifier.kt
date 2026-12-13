@@ -58,12 +58,19 @@ object PostTransferVerifier {
 
         val portArgs = if (port != 22) listOf("-p", "$port") else emptyList()
         val script = """
-            [ -f '$escapedPath' ] && [ ! -L '$escapedPath' ] || exit 1
-            SIZE=${'$'}(stat -c '%s' '$escapedPath' 2>/dev/null) ||
-                SIZE=${'$'}(stat -f '%z' '$escapedPath' 2>/dev/null) || exit 1
-            HASH=${'$'}(shasum -a 256 < '$escapedPath' 2>/dev/null) ||
-                HASH=${'$'}(sha256sum < '$escapedPath' 2>/dev/null) || exit 1
-            printf '%s|%s\n' "${'$'}SIZE" "${'$'}{HASH%% *}"
+            target='$escapedPath'
+            stamp() {
+                stat -c '%s|%d|%i|%y|%z' "${'$'}1" 2>/dev/null ||
+                    stat -f '%z|%d|%i|%m|%c' "${'$'}1" 2>/dev/null
+            }
+            [ -f "${'$'}target" ] && [ ! -L "${'$'}target" ] || exit 1
+            before=${'$'}(stamp "${'$'}target") || exit 1
+            HASH=${'$'}(shasum -a 256 < "${'$'}target" 2>/dev/null) ||
+                HASH=${'$'}(sha256sum < "${'$'}target" 2>/dev/null) || exit 1
+            [ -f "${'$'}target" ] && [ ! -L "${'$'}target" ] || exit 1
+            after=${'$'}(stamp "${'$'}target") || exit 1
+            [ "${'$'}before" = "${'$'}after" ] || exit 1
+            printf '%s|%s\n' "${'$'}{before%%|*}" "${'$'}{HASH%% *}"
         """.trimIndent()
 
         val cmd = lowPriority(
