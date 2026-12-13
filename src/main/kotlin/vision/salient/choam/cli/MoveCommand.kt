@@ -23,6 +23,8 @@ import vision.salient.choam.sync.TransferQueueStore
 import vision.salient.choam.sync.alwaysExcludedRsyncPatterns
 import vision.salient.choam.sync.DirectoryMoveExclusions
 import vision.salient.choam.sync.moveHostsOverlap
+import vision.salient.choam.sync.isMoveCleanupStagedPath
+import vision.salient.choam.sync.MOVE_STAGED_SOURCE_REFUSAL
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.file.Files
@@ -120,6 +122,7 @@ class MoveCommand : CliktCommand(
             ) {
                 throw CliktError("Live repository MOVE requires normalized absolute repository paths.")
             }
+            if (isMoveCleanupStagedPath(source)) throw CliktError(MOVE_STAGED_SOURCE_REFUSAL)
             if (plan) {
                 if (localMachine != sourceMachine) throw CliktError("Run the repository plan on the configured source machine.")
                 val binding = planDevices?.let {

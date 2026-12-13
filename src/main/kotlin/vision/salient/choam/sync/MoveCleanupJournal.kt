@@ -358,7 +358,7 @@ internal class MoveCleanupJournal(
         reverifyDestination: () -> Boolean,
     ): CleanupResult {
         if (isMoveCleanupStagedPath(Path.of(guard.sourcePath))) {
-            return CleanupResult(VerifyResult(false, "MOVE recovery files require explicit staged-source restoration."), null)
+            return CleanupResult(VerifyResult(false, MOVE_STAGED_SOURCE_REFUSAL), null)
         }
         val destination = if (destinationPath.endsWith("/")) {
             destinationPath + Path.of(guard.sourcePath).fileName
@@ -434,7 +434,7 @@ internal class MoveCleanupJournal(
         val source = Path.of(guard.sourcePath).toAbsolutePath()
         if (source != source.normalize()) return VerifyResult(false, "Cleanup requires a normalized source path")
         if (isMoveCleanupStagedPath(source)) {
-            return VerifyResult(false, "MOVE recovery files require explicit staged-source restoration.")
+            return VerifyResult(false, MOVE_STAGED_SOURCE_REFUSAL)
         }
         val sourceParentKey = moveSourceParentKey(source)
             ?: return VerifyResult(false, "Could not establish cleanup parent identity. Source retained.")
@@ -502,6 +502,7 @@ internal fun moveHostsOverlap(source: MachineProfile, destination: MachineProfil
         (source.tailscaleIp?.isNotBlank() == true && source.tailscaleIp == destination.tailscaleIp)
 
 private const val MOVE_CLEANUP_STAGE_PREFIX = ".choam-move-"
+internal const val MOVE_STAGED_SOURCE_REFUSAL = "MOVE recovery files require explicit staged-source restoration."
 
 internal fun isMoveCleanupStagedPath(path: Path): Boolean =
     path.toAbsolutePath().normalize().any { it.toString().startsWith(MOVE_CLEANUP_STAGE_PREFIX) }

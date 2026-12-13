@@ -169,6 +169,11 @@ class SendCommand : CliktCommand(
             else -> TransferPriority.NORMAL
         }
 
+        if (move && expandedSources.any { isMoveCleanupStagedPath(Path.of(it)) }) {
+            echo(MOVE_STAGED_SOURCE_REFUSAL, err = true)
+            exitProcess(1)
+        }
+
         if (move && expandedSources.any {
                 val path = Path.of(it)
                 !Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&

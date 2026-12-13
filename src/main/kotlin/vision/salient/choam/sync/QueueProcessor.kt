@@ -247,6 +247,10 @@ class QueueProcessor(
         }
 
         val srcFile = File(entry.sourcePath)
+        if (entry.mode == TransferMode.MOVE && isMoveCleanupStagedPath(srcFile.toPath())) {
+            failWithBackoff(entry, MOVE_STAGED_SOURCE_REFUSAL)
+            return SingleResult.FAILED
+        }
         if (!srcFile.exists()) {
             echo("  ${entry.id}: source not found: ${entry.sourcePath}")
             // Back off instead of a bare FAILED. A bare FAILED keeps retry_count=0 /

@@ -21,7 +21,7 @@ internal class DirectoryMoveManifest private constructor(
             check: () -> Unit = {},
         ): DirectoryMoveManifest {
             if (isMoveCleanupStagedPath(source)) {
-                throw IOException("MOVE recovery directories require explicit staged-source restoration.")
+                throw IOException(MOVE_STAGED_SOURCE_REFUSAL)
             }
             val excluded = DirectoryMoveExclusions(exclusions)
             val root = Files.readAttributes(source, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
