@@ -7,8 +7,11 @@ import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.required
 import mu.KotlinLogging
+import vision.salient.choam.config.MachineProfile
 import vision.salient.choam.dag.ConfigResolver
+import vision.salient.choam.lowPriority
 import vision.salient.choam.network.NetworkDetector
+import vision.salient.choam.niceRemote
 import vision.salient.choam.sync.RsyncTransferEngine
 import vision.salient.choam.network.TransferResult
 import vision.salient.choam.sync.ProcessingMode
@@ -19,9 +22,11 @@ import vision.salient.choam.sync.TransferQueueEntry
 import vision.salient.choam.sync.TransferQueueStore
 import vision.salient.choam.sync.alwaysExcludedRsyncPatterns
 import java.net.InetAddress
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.security.MessageDigest
 import java.sql.DriverManager
 
 private val logger = KotlinLogging.logger {}
@@ -46,7 +51,7 @@ data class MoveResult(
 class MoveCommand : CliktCommand(
     name = "move",
     help = """
-        Move a repository from this machine through the verified MOVE processor.
+        Move a repository through the verified MOVE processor on its source machine.
         Live MOVE uses the configured repository directory on the target machine.
         Use --dry-run to preview either transfer direction.
 
@@ -56,64 +61,64 @@ class MoveCommand : CliktCommand(
     private val from by option("--from", help = "Source machine name").required()
     private val to by option("--to", help = "Target machine name").required()
     private val dryRun by option("--dry-run", "-n", help = "Show what would be moved without transferring or deleting").flag()
+    private val sourceExecution by option("--source-execution", hidden = true)
 
     override fun run() {
         val config = try {
             ConfigResolver.resolve()
         } catch (e: Exception) {
-            echo("Error: ${e.message}", err = true)
-            echo("Run 'choam init' first to create config.", err = true)
-            return
+            throw CliktError("Could not load CHOAM configuration: ${e.message}")
         }
 
         // Resolve machines
         val sourceMachine = config.machines[from]
         if (sourceMachine == null) {
-            echo("Error: Source machine '$from' not found. Available: ${config.machines.keys.joinToString(", ")}", err = true)
-            return
+            throw CliktError("Source machine '$from' not found.")
         }
         val targetMachine = config.machines[to]
         if (targetMachine == null) {
-            echo("Error: Target machine '$to' not found. Available: ${config.machines.keys.joinToString(", ")}", err = true)
-            return
+            throw CliktError("Target machine '$to' not found.")
         }
 
-        if (from == to) {
-            echo("Error: Source and target machines are the same.", err = true)
-            return
+        if (from == to || sourceMachine == targetMachine) {
+            throw CliktError("Source and target machines are the same.")
         }
 
         // Resolve repo paths on both machines
         val sourceRepoPath = sourceMachine.repositories[repo]
         if (sourceRepoPath == null) {
-            echo("Error: Repository '$repo' not configured on source machine '$from'.", err = true)
-            echo("  Configured repos on $from: ${sourceMachine.repositories.keys.joinToString(", ").ifEmpty { "(none)" }}", err = true)
-            return
+            throw CliktError("Repository '$repo' is not configured on source machine '$from'.")
         }
         val targetRepoPath = targetMachine.repositories[repo]
         if (targetRepoPath == null) {
-            echo("Error: Repository '$repo' not configured on target machine '$to'.", err = true)
-            echo("  Configured repos on $to: ${targetMachine.repositories.keys.joinToString(", ").ifEmpty { "(none)" }}", err = true)
-            return
+            throw CliktError("Repository '$repo' is not configured on target machine '$to'.")
         }
 
         val repoConfig = config.repositories[repo]
         val excludePatterns = repoConfig?.excludePatterns ?: config.defaultSyncRules.excludePatterns
+        if (sourceExecution != null && dryRun) throw CliktError("Source execution requires live MOVE.")
         if (!dryRun) {
             val localMachine = TargetResolver(config).findLocalMachine()
-            if (localMachine == null || localMachine != sourceMachine || localMachine == targetMachine) {
-                throw CliktError("Run live repository MOVE on the source machine with a remote destination.")
-            }
             if (excludePatterns.any { it !in alwaysExcludedRsyncPatterns() }) {
                 throw CliktError("Live repository MOVE cannot represent this repository's custom exclusions.")
             }
             val source = Path.of(sourceRepoPath)
             val target = Path.of(targetRepoPath)
             if (!source.isAbsolute || !target.isAbsolute || source.parent == null || target.parent == null ||
-                source != source.normalize() || target != target.normalize() ||
-                !Files.isDirectory(source, NOFOLLOW_LINKS)
+                source != source.normalize() || target != target.normalize()
             ) {
-                throw CliktError("Live repository MOVE requires normalized absolute paths and a regular source directory.")
+                throw CliktError("Live repository MOVE requires normalized absolute repository paths.")
+            }
+            val binding = requestBinding(source, target, sourceMachine, targetMachine, excludePatterns)
+            if (sourceExecution != null && (localMachine != sourceMachine || sourceExecution != binding)) {
+                throw CliktError("Source execution host or repository configuration did not match the MOVE request.")
+            }
+            if (localMachine == targetMachine && sourceExecution == null) {
+                executeOnSource(targetMachine, sourceMachine, binding)
+                return
+            }
+            if (localMachine != sourceMachine || !Files.isDirectory(source, NOFOLLOW_LINKS)) {
+                throw CliktError("Live repository MOVE requires a regular directory on the configured source machine.")
             }
             val lock = QueueRunLock()
             if (!lock.tryAcquire()) throw CliktError("Another queue processor is active. No MOVE was admitted.")
@@ -207,6 +212,57 @@ class MoveCommand : CliktCommand(
         }
 
         echo("Dry run complete. No files or registry locations were changed.")
+    }
+
+    private fun requestBinding(
+        source: Path,
+        target: Path,
+        sourceMachine: MachineProfile,
+        targetMachine: MachineProfile,
+        exclusions: List<String>
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val identities = listOf(sourceMachine, targetMachine).flatMap {
+            listOf(it.name, it.hostname, it.tailscaleIp.orEmpty(), it.sshUser.orEmpty(), it.sshPort.toString())
+        }
+        val fields = listOf("choam-source-move-v1", repo, from, to, source.toString(), target.toString())
+        for (value in fields + identities + exclusions) {
+            val bytes = value.toByteArray(Charsets.UTF_8)
+            digest.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(bytes.size).array())
+            digest.update(bytes)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun executeOnSource(local: MachineProfile, source: MachineProfile, binding: String) {
+        val route = NetworkDetector().detectBestRoute(local, source)
+        val destination = source.sshUser?.let { "$it@${route.targetAddress}" } ?: route.targetAddress
+        val remoteCommand = niceRemote(
+            listOf("choam", "move", "--from", from, "--to", to, "--source-execution", binding, "--", repo)
+                .joinToString(" ") { shellEscape(it) }
+        )
+        val command = lowPriority(listOf(
+            "ssh", "-n", "-T", "-p", source.sshPort.toString(),
+            "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
+            "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+            "--", destination, remoteCommand
+        ))
+        echo("Running guarded repository MOVE on $from. Check that machine's queue if the connection drops.")
+        val process = try {
+            ProcessBuilder(command).inheritIO().start()
+        } catch (error: java.io.IOException) {
+            throw CliktError("Could not start the source SSH command: ${error.message}")
+        }
+        val status = try {
+            process.waitFor()
+        } catch (_: InterruptedException) {
+            process.destroy()
+            Thread.currentThread().interrupt()
+            throw CliktError("Source connection interrupted. Check the queue on $from before retrying.")
+        }
+        if (status != 0) {
+            throw CliktError("Source MOVE exited with status $status. Check the source output and queue before retrying.")
+        }
     }
 
     companion object {
