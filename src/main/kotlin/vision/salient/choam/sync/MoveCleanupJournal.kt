@@ -398,13 +398,21 @@ internal class MoveCleanupJournal(
             }
             checked
         }
-        val attempt = UUID.randomUUID().toString()
-        val removal = remove(guard, destinationMachine, destination, queueEntryId, sourceMachine, attempt, unixFsCid, reverifyDestination)
+        val attempt = UUID.randomUUID()
+        val removal = remove(guard, destinationMachine, destination, queueEntryId, sourceMachine, attempt.toString(), unixFsCid, reverifyDestination)
         val registryResult = if (removal.passed && sourceMachine != null) {
-            val result = MoveRegistryReconciler.reconcile(
-                registry, sourceMachine, guard.sourcePath, destinationMachine, destination, guard.fingerprint, unixFsCid
-            )
-            recordRegistryResult(attempt, result)
+            val receipt = runCatching { findAttempt(attempt) }.getOrNull()
+            val result = if (receipt?.outcome == "REMOVAL_CONFIRMED" &&
+                receipt.sourceParentKey != null && receipt.stageParentKey != null &&
+                moveCleanupSourceAbsent(Path.of(receipt.sourcePath), receipt.id, receipt.sourceParentKey, receipt.stageParentKey)
+            ) {
+                MoveRegistryReconciler.reconcile(
+                    registry, sourceMachine, guard.sourcePath, destinationMachine, destination, guard.fingerprint, unixFsCid
+                )
+            } else {
+                VerifyResult(false, "Could not reconfirm source absence before registry update.")
+            }
+            recordRegistryResult(attempt.toString(), result)
         } else observed
         return CleanupResult(removal, registryResult)
     }

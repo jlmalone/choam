@@ -379,7 +379,9 @@ class SourceGuard private constructor(
                 return VerifyResult(false, "Source or staged file changed. Retained at $staged")
             }
             Files.delete(staged)
-            if (Files.notExists(path, NOFOLLOW_LINKS) && Files.notExists(staged, NOFOLLOW_LINKS)) {
+            if (Files.notExists(path, NOFOLLOW_LINKS) && Files.notExists(staged, NOFOLLOW_LINKS) &&
+                moveSourceParentKey(path) == parentKey && moveSourceParentKey(staged) == stageParentKey
+            ) {
                 VerifyResult(true, "Guarded source removed")
             } else VerifyResult(false, "Source removal could not be confirmed")
         } catch (e: Exception) {
