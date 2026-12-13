@@ -240,8 +240,13 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     val encodedDelta = delta?.let { encodeEnvelope(2, Json.encodeToString(CatalogDelta.serializer(), it)) }
                     val incremental = delta?.takeIf { encodedDelta != null && encodedDelta.toByteArray().size <= 1024 * 1024 }
                     if (incremental != null) {
-                        writePublication(directory.resolve("${header.root}.${incremental.baseRevision}.delta"), requireNotNull(encodedDelta))
+                        val name = pagedDeltaName(header.root, incremental.baseRevision, incremental.baseDigest)
+                        writePublication(directory.resolve(name), requireNotNull(encodedDelta))
                     } else if (previous != null && revision - previous.revision == 1L) {
+                        val name = pagedDeltaName(header.root, previous.revision, requireNotNull(publishedEnvelope).digest)
+                        Files.deleteIfExists(directory.resolve(name))
+                    }
+                    if (previous != null && revision - previous.revision == 1L) {
                         Files.deleteIfExists(directory.resolve("${header.root}.${previous.revision}.delta"))
                     }
                     writePublication(path, paged)
@@ -391,11 +396,12 @@ private class PullCatalog : CliktCommand(name = "pull") {
             val localRevision = current.revision
             val next = Math.addExact(localRevision, 1L)
             require(current.digest.matches(sha256Pattern))
+            val exactDelta = "\"\$HOME/.sietch/shared/${pagedDeltaName(expectedRoot, localRevision, current.digest)}\""
             "head=''; if test -r ${base}.head\"; then head=\$(nice -n 19 /bin/cat ${base}.head\"); fi; " +
                 "case \"\$head\" in " +
                 "'$localRevision ${current.digest}') printf 'unchanged';; " +
-                "'$next '*) if test -r ${base}.$localRevision.delta\"; " +
-                "then nice -n 19 /bin/cat ${base}.$localRevision.delta\"; " +
+                "'$next '*) if test -r $exactDelta; then nice -n 19 /bin/cat $exactDelta; " +
+                "elif test -r ${base}.$localRevision.delta\"; then nice -n 19 /bin/cat ${base}.$localRevision.delta\"; " +
                 "else nice -n 19 /bin/cat ${base}.json\"; fi;; " +
                 "*) nice -n 19 /bin/cat ${base}.json\";; esac"
         }
@@ -915,11 +921,14 @@ private fun writePublication(target: Path, contents: String) {
 private fun pruneDeltas(directory: Path, root: String, revision: Long) {
     Files.newDirectoryStream(directory, "$root.*.delta").use { paths ->
         for (path in paths) {
-            val base = path.fileName.toString().removePrefix("$root.").removeSuffix(".delta").toLongOrNull()
+            val base = path.fileName.toString().removePrefix("$root.").removeSuffix(".delta").substringBefore('.').toLongOrNull()
             if (base != null && base < revision - 14) Files.deleteIfExists(path)
         }
     }
 }
+
+private fun pagedDeltaName(root: String, baseRevision: Long, baseDigest: String): String =
+    "$root.$baseRevision.$baseDigest.delta"
 
 private fun createDelta(previous: SharedCatalog, next: SharedCatalog, snapshotDigest: String): CatalogDelta {
     val before = previous.locations.associateBy(SharedLocation::path)
