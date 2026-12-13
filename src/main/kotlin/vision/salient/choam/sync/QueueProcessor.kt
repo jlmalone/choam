@@ -142,9 +142,9 @@ class QueueProcessor(
      * Process all pending queue entries.
      * Returns a summary of results.
      */
-    fun processAll(): ProcessingResult {
+    fun processAll(onlyEntryId: String? = null): ProcessingResult {
         // Watchdog: recover stale RUNNING entries
-        val recovered = queue.recoverStaleRunning()
+        val recovered = if (onlyEntryId == null) queue.recoverStaleRunning() else 0
         if (recovered > 0) {
             echo("Watchdog: recovered $recovered stale transfers stuck in RUNNING state")
         }
@@ -176,7 +176,7 @@ class QueueProcessor(
         var deferred = 0
 
         while (true) {
-            val entry = queue.claimNext() ?: break
+            val entry = queue.claimNext(onlyEntryId) ?: break
 
             try {
                 val result = processSingle(entry, localMachine)
@@ -190,6 +190,7 @@ class QueueProcessor(
                 failWithBackoff(entry, "Internal error: ${e.message}")
                 failed++
             }
+            if (onlyEntryId != null) break
         }
 
         if (completed + failed + deferred == 0) {

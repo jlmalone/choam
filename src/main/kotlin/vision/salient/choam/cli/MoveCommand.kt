@@ -11,7 +11,17 @@ import vision.salient.choam.dag.ConfigResolver
 import vision.salient.choam.network.NetworkDetector
 import vision.salient.choam.sync.RsyncTransferEngine
 import vision.salient.choam.network.TransferResult
+import vision.salient.choam.sync.ProcessingMode
+import vision.salient.choam.sync.QueueProcessor
+import vision.salient.choam.sync.QueueRunLock
+import vision.salient.choam.sync.TransferMode
+import vision.salient.choam.sync.TransferQueueEntry
+import vision.salient.choam.sync.TransferQueueStore
+import vision.salient.choam.sync.alwaysExcludedRsyncPatterns
 import java.net.InetAddress
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
 import java.sql.DriverManager
 
 private val logger = KotlinLogging.logger {}
@@ -36,9 +46,9 @@ data class MoveResult(
 class MoveCommand : CliktCommand(
     name = "move",
     help = """
-        Preview repository relocation between machines with --dry-run.
-        Live repository MOVE is paused pending per-file source cleanup verification.
-        Use pull, push, or a queued COPY as appropriate to retain the originals.
+        Move a repository from this machine through the verified MOVE processor.
+        Live MOVE requires matching repository directory names on both machines.
+        Use --dry-run to preview either transfer direction.
 
     """.trimIndent()
 ) {
@@ -48,9 +58,6 @@ class MoveCommand : CliktCommand(
     private val dryRun by option("--dry-run", "-n", help = "Show what would be moved without transferring or deleting").flag()
 
     override fun run() {
-        if (!dryRun) {
-            throw CliktError("Live repository MOVE is paused pending per-file cleanup verification. Use --dry-run to preview or copy to retain the originals.")
-        }
         val config = try {
             ConfigResolver.resolve()
         } catch (e: Exception) {
@@ -87,6 +94,48 @@ class MoveCommand : CliktCommand(
         if (targetRepoPath == null) {
             echo("Error: Repository '$repo' not configured on target machine '$to'.", err = true)
             echo("  Configured repos on $to: ${targetMachine.repositories.keys.joinToString(", ").ifEmpty { "(none)" }}", err = true)
+            return
+        }
+
+        val repoConfig = config.repositories[repo]
+        val excludePatterns = repoConfig?.excludePatterns ?: config.defaultSyncRules.excludePatterns
+        if (!dryRun) {
+            val localMachine = TargetResolver(config).findLocalMachine()
+            if (localMachine == null || localMachine != sourceMachine || localMachine == targetMachine) {
+                throw CliktError("Run live repository MOVE on the source machine with a remote destination.")
+            }
+            if (excludePatterns.any { it !in alwaysExcludedRsyncPatterns() }) {
+                throw CliktError("Live repository MOVE cannot represent this repository's custom exclusions.")
+            }
+            val source = Path.of(sourceRepoPath)
+            val target = Path.of(targetRepoPath)
+            val parent = target.parent
+            if (!source.isAbsolute || !target.isAbsolute || parent == null ||
+                source != source.normalize() || target != target.normalize() ||
+                source.fileName != target.fileName || !Files.isDirectory(source, NOFOLLOW_LINKS)
+            ) {
+                throw CliktError("Live repository MOVE requires matching, absolute directory paths and a regular source directory.")
+            }
+            val lock = QueueRunLock()
+            if (!lock.tryAcquire()) throw CliktError("Another queue processor is active. No MOVE was admitted.")
+            lock.use {
+                val queue = TransferQueueStore()
+                val admitted = queue.add(
+                    TransferQueueEntry(
+                        sourcePath = source.toString(),
+                        destinationMachine = to,
+                        destinationPath = parent.toString().trimEnd('/') + "/",
+                        mode = TransferMode.MOVE
+                    )
+                )
+                echo("Repository MOVE queue entry: ${admitted.id}")
+                val result = QueueProcessor(config, queue, ProcessingMode.INTERACTIVE, echo = ::echo)
+                    .processAll(onlyEntryId = admitted.id)
+                if (result.completed != 1) {
+                    throw CliktError("Repository MOVE did not complete. Check queue entry ${admitted.id}.")
+                }
+                echo("Verified repository files moved. Registry reconciliation is pending.")
+            }
             return
         }
 
@@ -128,10 +177,6 @@ class MoveCommand : CliktCommand(
         }
         echo("\u001b[32mReachable\u001b[0m")
         echo()
-
-        // Get exclude patterns
-        val repoConfig = config.repositories[repo]
-        val excludePatterns = repoConfig?.excludePatterns ?: config.defaultSyncRules.excludePatterns
 
         // ============ PHASE 1: TRANSFER ============
         echo("Phase 1: Transfer ($from → $to)")

@@ -329,7 +329,7 @@ class TransferQueueStore(
      * Uses UPDATE ... WHERE to prevent two processors from claiming the same entry.
      * Returns null if no entries are available.
      */
-    fun claimNext(): TransferQueueEntry? {
+    fun claimNext(onlyEntryId: String? = null): TransferQueueEntry? {
         val now = Instant.now().toString()
         val pid = ProcessHandle.current().pid()
         val claimed = getConnection().use { conn ->
@@ -342,11 +342,14 @@ class TransferQueueStore(
                     WHERE status IN ('PENDING', 'FAILED')
                       AND retry_count <= ?
                       AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                      AND (? IS NULL OR id = ?)
                     ORDER BY priority ASC, created_at ASC
                     LIMIT 1
                 """.trimIndent()).use { ps ->
                     ps.setInt(1, TransferQueueEntry.MAX_RETRIES)
                     ps.setString(2, now)
+                    ps.setString(3, onlyEntryId)
+                    ps.setString(4, onlyEntryId)
                     ps.executeQuery().use { rs ->
                         if (rs.next()) rs.getString("id") else null
                     }
