@@ -189,7 +189,7 @@ If the root changes during the probe, path observations are discarded.
 These are filesystem metadata observations. A matching size does not confirm
 current file content or readability. Probes perform no remote calls.
 
-Schema 5 accepts `--storage-observations <absolute-cache-path>` together with
+Use `--storage-observations <absolute-cache-path>` together with
 `--destination-mount <absolute-mount-path>`. It reads a local Server Monitor
 storage cache and finds the exact mount under the same enrolled UUID as the
 catalog origin. It records the observation's time and its order relative to
@@ -197,3 +197,12 @@ each MOVE verification record. An absent mount was absent from the cached
 listing. This does not establish present availability or the identity of the
 physical device behind a mount path. With neither optional check configured,
 reconciliation only reads the journal and catalog.
+
+Schema 6 includes recommended read-only checks and counts for the current
+page. For example, an absent destination catalog entry calls for comparing
+the destination and catalog, and an unresolved cleanup calls for inspecting
+the exact attempt ID. `--max-observation-age-seconds` flags evidence older
+than the supplied threshold (default one day). Revision, exchange, content
+verification and mount times are evaluated separately. The age of an
+immutable catalog revision does not establish how recently the drive was
+scanned.

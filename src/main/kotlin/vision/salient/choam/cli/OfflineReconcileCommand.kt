@@ -18,6 +18,7 @@ import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.SQLException
+import java.time.Duration
 import java.time.Instant
 import java.util.UUID
 
@@ -41,6 +42,9 @@ internal class OfflineReconcileCommand : CliktCommand(
     private val destinationMount by option(
         "--destination-mount", help = "Expected absolute mount path containing the destination catalog root."
     )
+    private val maxObservationAgeSeconds by option(
+        "--max-observation-age-seconds", help = "Flag recorded evidence older than this age (default 86400)."
+    ).long().default(86_400L)
 
     @Serializable
     private data class Finding(
@@ -52,6 +56,9 @@ internal class OfflineReconcileCommand : CliktCommand(
         val catalogContentVerifiedAt: String?, val catalogContentVerificationOrder: String?,
         val expectedSize: Long, val localPathObservation: String?,
         val fleetObservationOrder: String?,
+        val registryTracked: Boolean,
+        val catalogContentAge: EvidenceAge,
+        val recommendedChecks: List<String>,
     )
 
     @Serializable
@@ -60,6 +67,12 @@ internal class OfflineReconcileCommand : CliktCommand(
         val catalogRevision: Long?, val catalogObservedAt: String?,
         val localRootObservation: String?, val localObservationStartedAt: String?,
         val fleetStorage: FleetStorageObservation?,
+        val catalogRevisionAge: EvidenceAge,
+        val catalogExchangeAge: EvidenceAge,
+        val fleetStorageAge: EvidenceAge,
+        val observationAgeThresholdSeconds: Long,
+        val observationChecks: List<String>,
+        val pageCheckCounts: Map<String, Int>,
         val scanned: Int, val cursor: Long, val more: Boolean, val findings: List<Finding>,
     )
 
@@ -68,15 +81,20 @@ internal class OfflineReconcileCommand : CliktCommand(
         val sha256: String, val size: Long, val outcome: String?, val finishedAt: String?,
         val queueEntryId: String?, val authorizedAt: String, val registryReconciledAt: String?,
         val destinationOrigin: String?,
+        val registryTracked: Boolean,
     )
 
-    private data class CatalogRoot(val revision: Long, val observedAt: String, val withdrawn: Boolean)
+    @Serializable
+    private data class EvidenceAge(val state: String, val ageSeconds: Long?, val recordedAt: String?)
+
+    private data class CatalogRoot(val revision: Long, val observedAt: String, val withdrawn: Boolean, val exchangedAt: String?)
     private data class CatalogComparison(
         val evidence: String, val verifiedAt: String? = null, val verificationOrder: String? = null,
     )
 
     override fun run() {
         require(after >= 0 && limit in 1..100) { "Invalid journal page bounds" }
+        require(maxObservationAgeSeconds in 1..31_536_000L) { "Invalid observation age threshold" }
         require(UUID.fromString(origin).toString() == origin && UUID.fromString(root).toString() == root) {
             "Expected canonical origin and root UUIDs"
         }
@@ -108,6 +126,9 @@ internal class OfflineReconcileCommand : CliktCommand(
                 db.autoCommit = false
                 val catalog = readRoot(db)
                 val now = Instant.now()
+                val catalogAge = evidenceAge(catalog?.observedAt, now)
+                val exchangeAge = evidenceAge(catalog?.exchangedAt, now)
+                val fleetAge = evidenceAge(fleet?.observedAt, now)
                 val findings = rows.take(limit).mapNotNull { row ->
                     if (row.destinationOrigin?.let { it != origin } ?: (row.machine != machine)) return@mapNotNull null
                     val destination = runCatching { Path.of(row.destination) }.getOrNull()
@@ -121,13 +142,25 @@ internal class OfflineReconcileCommand : CliktCommand(
                         if (row.destinationOrigin != null) "RECORDED_ORIGIN_BINDING" else "REQUESTED_MACHINE_MAPPING",
                         comparison.verifiedAt, comparison.verificationOrder,
                         row.size, null, fleetTime?.let { comparisonOrder(it, row.authorizedAt, now) },
+                        row.registryTracked, evidenceAge(comparison.verifiedAt, now), emptyList(),
                     )
                 }
                 Report(
-                    schema = 5, origin = origin, root = root,
+                    schema = 6, origin = origin, root = root,
                     catalogRevision = catalog?.revision, catalogObservedAt = catalog?.observedAt,
                     localRootObservation = initialRoot, localObservationStartedAt = localStarted,
                     fleetStorage = fleet,
+                    catalogRevisionAge = catalogAge, catalogExchangeAge = exchangeAge, fleetStorageAge = fleetAge,
+                    observationAgeThresholdSeconds = maxObservationAgeSeconds,
+                    observationChecks = buildList {
+                        if (catalog == null || catalog.withdrawn) add("CHECK_CATALOG_ROOT")
+                        if (catalogAge.state == "OLDER_THAN_THRESHOLD") add("REVIEW_CATALOG_REVISION_AGE")
+                        if (exchangeAge.state != "WITHIN_THRESHOLD") add("CHECK_CATALOG_EXCHANGE")
+                        if (fleet != null && (fleet.state != "CACHED_MOUNT_OBSERVED" || fleetAge.state != "WITHIN_THRESHOLD")) {
+                            add("REFRESH_FLEET_MOUNT_OBSERVATION")
+                        }
+                    },
+                    pageCheckCounts = emptyMap(),
                     scanned = minOf(rows.size, limit), cursor = rows.take(limit).lastOrNull()?.number ?: after,
                     more = rows.size > limit, findings = findings,
                 )
@@ -140,9 +173,44 @@ internal class OfflineReconcileCommand : CliktCommand(
                 if (probeRoot(scope, expectedLocalIdentity) == initialRoot) catalogReport.copy(findings = findings)
                 else catalogReport.copy(localRootObservation = "ROOT_CHANGED_DURING_PROBE")
             } else catalogReport
-            echo(Json.encodeToString(Report.serializer(), report))
+            val findings = report.findings.map { finding ->
+                finding.copy(recommendedChecks = recommendedChecks(finding))
+            }
+            val observationChecks = if (report.localRootObservation == null || report.localRootObservation == "ROOT_IDENTITY_MATCHED") {
+                report.observationChecks
+            } else report.observationChecks + "CHECK_LOCAL_ROOT_IDENTITY"
+            echo(Json.encodeToString(Report.serializer(), report.copy(
+                findings = findings, observationChecks = observationChecks,
+                pageCheckCounts = findings.flatMap { it.recommendedChecks }.groupingBy { it }.eachCount().toSortedMap(),
+            )))
         } catch (error: SQLException) {
             throw CliktError("Could not read the local MOVE journal or offline catalog index.")
+        }
+    }
+
+    private fun evidenceAge(value: String?, now: Instant): EvidenceAge {
+        val timestamp = value?.let { runCatching { Instant.parse(it) }.getOrNull() }
+        if (timestamp == null || timestamp > now) return EvidenceAge("UNKNOWN", null, value)
+        val age = Duration.between(timestamp, now).seconds
+        val state = if (age > maxObservationAgeSeconds) "OLDER_THAN_THRESHOLD" else "WITHIN_THRESHOLD"
+        return EvidenceAge(state, age, value)
+    }
+
+    private fun recommendedChecks(finding: Finding): List<String> = buildList {
+        val absenceRecorded = finding.cleanupOutcome in setOf("REMOVAL_CONFIRMED", "ABSENCE_RECONCILED")
+        if (!absenceRecorded) add("INSPECT_SOURCE_CLEANUP_RECEIPT")
+        if (absenceRecorded && finding.registryTracked && finding.registryReconciledAt == null) {
+            add("INSPECT_REGISTRY_RECONCILIATION")
+        }
+        when (finding.catalogEvidence) {
+            "MISSING_FROM_PUBLISHED_CATALOG", "DIFFERS_FROM_PUBLISHED_CATALOG" ->
+                add("COMPARE_DESTINATION_WITH_CATALOG")
+            "CATALOG_PRECEDES_VERIFICATION_RECORD", "OBSERVATION_ORDER_UNKNOWN" ->
+                add("CHECK_CATALOG_OBSERVATION_ORDER")
+        }
+        if (finding.catalogContentAge.state == "OLDER_THAN_THRESHOLD") add("REVIEW_CATALOG_CONTENT_VERIFICATION_AGE")
+        if (finding.localPathObservation != null && finding.localPathObservation != "REGULAR_FILE_SIZE_MATCH") {
+            add("INSPECT_LOCAL_DESTINATION_PATH")
         }
     }
 
@@ -211,9 +279,10 @@ internal class OfflineReconcileCommand : CliktCommand(
         }
         val registryEvidence = if ("registry_reconciled_at" in columns) "registry_reconciled_at" else "NULL"
         val destinationOrigin = if ("destination_origin" in columns) "destination_origin" else "NULL"
+        val registryAuthority = if ("registry_source_machine" in columns) "registry_source_machine IS NOT NULL" else "0"
         db.prepareStatement("""
             SELECT rowid, attempt_id, destination_machine, destination_path, source_sha256, source_size,
-                   outcome, finished_at, queue_entry_id, authorized_at, $registryEvidence, $destinationOrigin
+                   outcome, finished_at, queue_entry_id, authorized_at, $registryEvidence, $destinationOrigin, $registryAuthority
             FROM move_cleanup_attempts WHERE rowid > ? ORDER BY rowid LIMIT ?
         """.trimIndent()).use { statement ->
             statement.setLong(1, after)
@@ -224,7 +293,7 @@ internal class OfflineReconcileCommand : CliktCommand(
                         rows.getLong(1), rows.getString(2), rows.getString(3), rows.getString(4),
                         rows.getString(5), rows.getLong(6), rows.getString(7), rows.getString(8),
                         rows.getString(9), rows.getString(10), rows.getString(11),
-                        rows.getString(12),
+                        rows.getString(12), rows.getBoolean(13),
                     ))
                 }
             }
@@ -232,11 +301,11 @@ internal class OfflineReconcileCommand : CliktCommand(
     }
 
     private fun readRoot(db: Connection): CatalogRoot? =
-        db.prepareStatement("SELECT revision, observed_at, withdrawn FROM offline_roots WHERE origin=? AND root=?").use {
+        db.prepareStatement("SELECT revision, observed_at, withdrawn, exchanged_at FROM offline_roots WHERE origin=? AND root=?").use {
             it.setString(1, origin)
             it.setString(2, root)
             it.executeQuery().use { rows ->
-                if (rows.next()) CatalogRoot(rows.getLong(1), rows.getString(2), rows.getBoolean(3)) else null
+                if (rows.next()) CatalogRoot(rows.getLong(1), rows.getString(2), rows.getBoolean(3), rows.getString(4)) else null
             }
         }
 
