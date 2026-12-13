@@ -31,6 +31,12 @@ private const val MAX_PAGED_CATALOG_BYTES = 512L * 1024 * 1024
 internal const val CATALOG_DEFERRED_STATUS = 75
 private val enrollmentJson = Json { ignoreUnknownKeys = true }
 private val sha256Pattern = Regex("[a-f0-9]{64}")
+private const val MAX_SCAN_RECEIPT_BYTES = 1024
+
+@Serializable
+private data class CatalogScanReceipt(
+    val origin: String, val root: String, val revision: Long, val digest: String, val observedAt: String, val validatedAt: String,
+)
 
 @Serializable
 internal data class SharedLocation(val path: String, val sha256: String, val size: Long, val verifiedAt: String)
@@ -92,23 +98,26 @@ private class PublishCatalog : CliktCommand(name = "publish") {
         checkUuid(scope.rootId)
         val observationPath = enrollmentPath.parent.resolve(scope.rootId).resolve("observation.json")
         openCatalogObservation(observationPath).use { local ->
-            publish(local, scope)
-            if (!withdraw) {
-                val summary = ObservationSummary(
-                    local.originId, local.rootId, local.revision, local.observedAt, local.count,
-                )
-                readPublishedObservationFreshness(observationPath, summary)?.let { validatedAt ->
-                    recordLocalCatalogFreshness(Path.of(index), summary, validatedAt)
-                }
-            }
+            val summary = ObservationSummary(local.originId, local.rootId, local.revision, local.observedAt, local.count)
+            publish(local, scope, if (withdraw) null else readPublishedObservationFreshness(observationPath, summary))
         }
     }
 
-    private fun publish(local: CatalogObservation, scope: SharedEnrollment) {
+    private fun publish(local: CatalogObservation, scope: SharedEnrollment, validatedAt: Instant?) {
         require(local.originId == scope.originId && local.rootId == scope.rootId)
         val directory = Path.of(System.getProperty("user.home"), ".sietch", "shared")
         Files.createDirectories(directory)
         val path = directory.resolve("${local.rootId}.json")
+        fun publishFreshness(digest: String) {
+            if (validatedAt == null) return
+            val receipt = CatalogScanReceipt(local.originId, local.rootId, local.revision, digest, local.observedAt, validatedAt.toString())
+            recordCatalogFreshness(Path.of(index), receipt, validatedAt, peer = false)
+            val scanPath = directory.resolve("${local.rootId}.scan")
+            val content = Json.encodeToString(CatalogScanReceipt.serializer(), receipt)
+            if (Files.notExists(scanPath) || Files.size(scanPath) != content.length.toLong() || readBounded(scanPath) != content) {
+                writePublication(scanPath, content)
+            }
+        }
         java.nio.channels.FileChannel.open(
             directory.resolve("${local.rootId}.lock"),
             java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE,
@@ -144,6 +153,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     require(matches) { "Publication would overwrite a current revision" }
                     val existingDigest = requireNotNull(publishedEnvelope).digest
                     activateSnapshot(Path.of(index), header, existingDigest, locations, count)
+                    publishFreshness(existingDigest)
                     val head = directory.resolve("${header.root}.head")
                     val expected = "$revision $existingDigest"
                     if (Files.notExists(head) || Files.size(head) != expected.length.toLong() ||
@@ -165,6 +175,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     pruneDeltas(directory, header.root, revision)
                     prunePublishedPages(directory, header.root, publishedEnvelope, decodeEnvelope(paged))
                     activateSnapshot(Path.of(index), header, pagedDigest, locations, count)
+                    publishFreshness(pagedDigest)
                     echo("Published paged catalog revision $revision")
                     return
                 }
@@ -187,18 +198,22 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 } else {
                     activateSnapshot(localIndex, snapshot, digest(payload))
                 }
+                publishFreshness(digest(payload))
                 echo("Published revision $revision")
             }
         }
     }
 }
 
-private fun recordLocalCatalogFreshness(path: Path, summary: ObservationSummary, validatedAt: Instant) {
+private fun recordCatalogFreshness(path: Path, receipt: CatalogScanReceipt, validatedAt: Instant, peer: Boolean) {
+    val localTable = "offline_local_scan_freshness"
+    val peerTable = "offline_peer_scan_freshness"
+    val table = if (peer) peerTable else localTable
     DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
         db.createStatement().use { statement ->
             statement.execute("PRAGMA busy_timeout=3000")
-            statement.executeUpdate("""
-                CREATE TABLE IF NOT EXISTS offline_local_scan_freshness (
+            for (name in listOf(localTable, peerTable)) statement.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS $name (
                     origin TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL,
                     recorded_at TEXT NOT NULL, validated_at_ms INTEGER NOT NULL,
                     PRIMARY KEY(origin, root)
@@ -206,20 +221,20 @@ private fun recordLocalCatalogFreshness(path: Path, summary: ObservationSummary,
             """.trimIndent())
         }
         db.prepareStatement("""
-            INSERT INTO offline_local_scan_freshness(origin, root, revision, recorded_at, validated_at_ms)
+            INSERT INTO $table(origin, root, revision, recorded_at, validated_at_ms)
             SELECT origin, root, revision, observed_at, ? FROM offline_roots
-            WHERE origin=? AND root=? AND revision=? AND observed_at=? AND withdrawn=0
+            WHERE origin=? AND root=? AND revision=? AND observed_at=? AND withdrawn=0 AND digest=?
             ON CONFLICT(origin, root) DO UPDATE SET revision=excluded.revision, recorded_at=excluded.recorded_at,
                 validated_at_ms=excluded.validated_at_ms
-            WHERE offline_local_scan_freshness.revision <> excluded.revision OR
-                  offline_local_scan_freshness.recorded_at <> excluded.recorded_at OR
-                  offline_local_scan_freshness.validated_at_ms < excluded.validated_at_ms
+            WHERE $table.revision <> excluded.revision OR $table.recorded_at <> excluded.recorded_at OR
+                  $table.validated_at_ms < excluded.validated_at_ms
         """.trimIndent()).use {
             it.setLong(1, validatedAt.toEpochMilli())
-            it.setString(2, summary.originId)
-            it.setString(3, summary.rootId)
-            it.setLong(4, summary.revision)
-            it.setString(5, summary.observedAt)
+            it.setString(2, receipt.origin)
+            it.setString(3, receipt.root)
+            it.setLong(4, receipt.revision)
+            it.setString(5, receipt.observedAt)
+            it.setString(6, receipt.digest)
             it.executeUpdate()
         }
     }
@@ -253,10 +268,33 @@ private class PullCatalog : CliktCommand(name = "pull") {
                 "else nice -n 19 /bin/cat ${base}.json\"; fi;; " +
                 "*) nice -n 19 /bin/cat ${base}.json\";; esac"
         }
-        val bytes = fetch(remote, MAX_SNAPSHOT_BYTES)
+        val prefix = "scan=''; if test -f ${base}.scan\"; then scan=\$(nice -n 19 /usr/bin/head -c ${MAX_SCAN_RECEIPT_BYTES + 1} ${base}.scan\" | /usr/bin/tr '\\n\\r' '  '); fi; " +
+            "printf '%s\\n' \"\$scan\"; "
+        val bytes = fetch(prefix + remote, MAX_SNAPSHOT_BYTES + MAX_SCAN_RECEIPT_BYTES + 2)
+        val separator = bytes.indexOf('\n'.code.toByte())
+        require(separator in 0..(MAX_SCAN_RECEIPT_BYTES + 1)) { "Invalid catalog scan receipt framing" }
+        val payload = bytes.copyOfRange(separator + 1, bytes.size)
+        require(payload.size <= MAX_SNAPSHOT_BYTES)
+        applyResponse(localIndex, current, payload, bytes.size)
+        if (separator in 1..MAX_SCAN_RECEIPT_BYTES) {
+            val receipt = runCatching {
+                Json.decodeFromString<CatalogScanReceipt>(bytes.decodeToString(0, separator, throwOnInvalidSequence = true))
+            }.getOrNull()
+            if (receipt != null && receipt.origin == expectedOrigin && receipt.root == expectedRoot &&
+                receipt.revision > 0 && receipt.digest.matches(sha256Pattern)
+            ) {
+                val time = runCatching { Instant.parse(receipt.validatedAt) }.getOrNull()
+                if (time != null && time > Instant.EPOCH && !time.isAfter(Instant.now())) {
+                    recordCatalogFreshness(localIndex, receipt, time, peer = true)
+                }
+            }
+        }
+    }
+
+    private fun applyResponse(localIndex: Path, current: CatalogCursor?, bytes: ByteArray, receivedBytes: Int) {
         val response = bytes.decodeToString(throwOnInvalidSequence = true)
         if (response == "unchanged" && current != null) {
-            echo("Local index unchanged at revision ${current.revision}, received ${bytes.size} bytes")
+            echo("Local index unchanged at revision ${current.revision}, received $receivedBytes bytes")
             return
         }
         val envelope = decodeEnvelope(response)
@@ -264,7 +302,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
             val delta = Json.decodeFromString<CatalogDelta>(envelope.payload)
             require(delta.origin == expectedOrigin && delta.root == expectedRoot) { "Delta outside enrolled scope" }
             val rowsChanged = activateDelta(localIndex, delta)
-            echo("Local index at revision ${delta.revision}, received ${bytes.size} bytes, changed $rowsChanged locations")
+            echo("Local index at revision ${delta.revision}, received $receivedBytes bytes, changed $rowsChanged locations")
             return
         }
         if (envelope.format == PAGED_CATALOG_FORMAT) {
@@ -277,13 +315,13 @@ private class PullCatalog : CliktCommand(name = "pull") {
             require(current == null || !current.withdrawn && manifest.revision > current.revision) {
                 "Stale, conflicting, or withdrawn paged snapshot"
             }
-            pullPages(localIndex, manifest, envelope.digest, bytes.size)
+            pullPages(localIndex, manifest, envelope.digest, receivedBytes)
             return
         }
         val snapshot = decodeSnapshotEnvelope(envelope)
         require(snapshot.origin == expectedOrigin && snapshot.root == expectedRoot) { "Snapshot outside enrolled scope" }
         activateSnapshot(localIndex, snapshot, envelope.digest)
-        echo("Local index at revision ${snapshot.revision}, received ${bytes.size} bytes (snapshot)")
+        echo("Local index at revision ${snapshot.revision}, received $receivedBytes bytes (snapshot)")
     }
 
     private fun fetch(remote: String, limit: Int): ByteArray {
