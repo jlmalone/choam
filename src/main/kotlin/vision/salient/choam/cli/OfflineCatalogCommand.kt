@@ -6,9 +6,11 @@ import com.github.ajalt.clikt.core.subcommands
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
+import com.github.ajalt.clikt.parameters.types.long
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import org.sqlite.ProgressHandler
 import vision.salient.sietch.core.ObservationSummary
 import vision.salient.sietch.core.readPublishedObservationFreshness
 import java.nio.file.Files
@@ -292,8 +294,18 @@ private class PullCatalog : CliktCommand(name = "pull") {
     private val expectedRoot by argument()
     private val index by argument()
     private val sshConfig by option("--ssh-config", help = "Private OpenSSH configuration for this exchange")
+    private val maxSeconds by option("--max-seconds", help = "Time budget for a scheduled pull").long()
+    private var deadline: Long? = null
+
+    private fun checkPullTime() {
+        if (deadline?.let { System.nanoTime() - it >= 0 } == true) throw catalogPullDeferred()
+    }
 
     override fun run() {
+        deadline = maxSeconds?.let {
+            require(it in 1..300) { "Pull time budget must be between 1 and 300 seconds" }
+            System.nanoTime() + TimeUnit.SECONDS.toNanos(it)
+        }
         require(peer.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.@-]*"))) { "Invalid SSH destination" }
         checkUuid(expectedOrigin)
         checkUuid(expectedRoot)
@@ -366,11 +378,12 @@ private class PullCatalog : CliktCommand(name = "pull") {
         }
         val snapshot = decodeSnapshotEnvelope(envelope)
         require(snapshot.origin == expectedOrigin && snapshot.root == expectedRoot) { "Snapshot outside enrolled scope" }
-        activateSnapshot(localIndex, snapshot, envelope.digest)
+        activateSnapshot(localIndex, snapshot, envelope.digest, deadline = deadline)
         echo("Local index at revision ${snapshot.revision}, received $receivedBytes bytes (snapshot)")
     }
 
     private fun fetch(remote: String, limit: Int): ByteArray {
+        checkPullTime()
         val command = mutableListOf("/usr/bin/ssh")
         sshConfig?.let { command.addAll(listOf("-F", Path.of(it).toAbsolutePath().toString())) }
         command.addAll(listOf(
@@ -382,11 +395,14 @@ private class PullCatalog : CliktCommand(name = "pull") {
         val timer = java.util.Timer(true)
         timer.schedule(object : java.util.TimerTask() {
             override fun run() { process.destroyForcibly() }
-        }, 30_000)
+        }, deadline?.let { TimeUnit.NANOSECONDS.toMillis(it - System.nanoTime()).coerceIn(1, 30_000) } ?: 30_000)
         val bytes = try {
             val received = process.inputStream.use { it.readNBytes(limit + 1) }
             require(received.size <= limit)
-            check(process.waitFor(2, TimeUnit.SECONDS) && process.exitValue() == 0) { "Snapshot SSH read failed" }
+            val waitMillis = deadline?.let { TimeUnit.NANOSECONDS.toMillis(it - System.nanoTime()).coerceIn(1, 2_000) } ?: 2_000L
+            val completed = process.waitFor(waitMillis, TimeUnit.MILLISECONDS)
+            check(completed && process.exitValue() == 0) { "Snapshot SSH read failed" }
+            checkPullTime()
             received
         } finally {
             timer.cancel()
@@ -435,20 +451,23 @@ private class PullCatalog : CliktCommand(name = "pull") {
                         available++
                     }
                 }
-                val preparedPages = prepareCatalogPages(preparedIndex, stage, manifest, manifestDigest)
+                val preparedPages = prepareCatalogPages(preparedIndex, stage, manifest, manifestDigest, ::checkPullTime)
                 if (preparedPages < manifest.pages.size) {
                     throw CliktError(
                         "Downloaded $available/${manifest.pages.size} pages, prepared $preparedPages, received $totalBytes bytes. Active revision preserved.",
                         statusCode = CATALOG_DEFERRED_STATUS)
                 }
                 activateSnapshot(indexPath, manifest.header(), manifestDigest,
-                    expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size)
+                    expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size, deadline = deadline)
                 Files.deleteIfExists(preparedIndex)
                 echo("Local index at revision ${manifest.revision}, received $totalBytes bytes (paged snapshot)")
             }
         }
     }
 }
+
+private fun catalogPullDeferred() = CliktError("Catalog pull reached its time budget. Active revision preserved.",
+    statusCode = CATALOG_DEFERRED_STATUS)
 
 private fun retireSupersededPreparation(directory: Path, root: String, active: String) {
     val prefix = "$root.prepared."
@@ -466,7 +485,10 @@ private fun retireSupersededPreparation(directory: Path, root: String, active: S
     }
 }
 
-private fun prepareCatalogPages(path: Path, directory: Path, manifest: PagedCatalog, manifestDigest: String): Int {
+private fun prepareCatalogPages(
+    path: Path, directory: Path, manifest: PagedCatalog, manifestDigest: String, checkTime: () -> Unit,
+): Int {
+    checkTime()
     require(Files.notExists(path, NOFOLLOW_LINKS) || Files.isRegularFile(path, NOFOLLOW_LINKS)) {
         "Prepared catalog path is not a regular file"
     }
@@ -504,6 +526,7 @@ private fun prepareCatalogPages(path: Path, directory: Path, manifest: PagedCata
         }
         require(pages in 0..manifest.pages.size && (pages == 0) == (lastPath == null)) { "Invalid prepared catalog cursor" }
         for (page in manifest.pages.asSequence().drop(pages).take(MAX_PAGES_PREPARED_PER_PULL)) {
+            checkTime()
             val cached = directory.resolve(pageName(manifest.root, page.digest))
             if (Files.notExists(cached, NOFOLLOW_LINKS)) break
             val entries = readVerifiedPage(cached, page, discardInvalid = true)
@@ -886,7 +909,10 @@ private fun activateSnapshot(
     expectedCount: Int = snapshot.locations.size,
     preparedIndex: Path? = null,
     expectedPages: Int = 0,
+    deadline: Long? = null,
 ) {
+    fun expired() = deadline?.let { System.nanoTime() - it >= 0 } == true
+    if (expired()) throw catalogPullDeferred()
     DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
         if (preparedIndex != null) {
             db.prepareStatement("ATTACH DATABASE ? AS prepared").use {
@@ -900,6 +926,9 @@ private fun activateSnapshot(
             it.execute("BEGIN IMMEDIATE")
         }
         try {
+            if (deadline != null) ProgressHandler.setHandler(db, 1_000, object : ProgressHandler() {
+                override fun progress(): Int = if (expired()) 1 else 0
+            })
             db.createStatement().use {
                 it.execute("""
                     CREATE TABLE IF NOT EXISTS offline_roots (
@@ -1000,10 +1029,13 @@ private fun activateSnapshot(
                 it.setInt(7, if (snapshot.withdrawn) 1 else 0)
                 it.executeUpdate()
             }
+            if (expired()) throw catalogPullDeferred()
             db.createStatement().use { it.execute("COMMIT") }
         } catch (failure: Exception) {
+            if (deadline != null) ProgressHandler.clearHandler(db)
             runCatching { db.createStatement().use { it.execute("ROLLBACK") } }
                 .exceptionOrNull()?.let(failure::addSuppressed)
+            if (failure is java.sql.SQLException && failure.errorCode == 9 && expired()) throw catalogPullDeferred()
             throw failure
         }
     }

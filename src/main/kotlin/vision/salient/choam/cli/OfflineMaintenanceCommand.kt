@@ -156,12 +156,15 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             } else {
                 val peerPosition = position - localCount
                 val peer = config.peers[peerPosition]
-                val pull = choam + listOf(
-                    "pull", "--ssh-config", config.sshConfigPath,
-                    peer.host, peer.origin, peer.root, config.indexPath,
-                )
-                stage("pull ${peerPosition + 1}", pull, 34, deadline).also {
-                    if (it != 0 && it != CATALOG_DEFERRED_STATUS) remoteCompletionConfirmed = false
+                val pullSeconds = minOf(34L, TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime()))
+                if (pullSeconds <= 2) CATALOG_DEFERRED_STATUS else {
+                    val pull = choam + listOf(
+                        "pull", "--ssh-config", config.sshConfigPath, "--max-seconds", (pullSeconds - 2).toString(),
+                        peer.host, peer.origin, peer.root, config.indexPath,
+                    )
+                    stage("pull ${peerPosition + 1}", pull, pullSeconds, deadline).also {
+                        if (it != 0 && it != CATALOG_DEFERRED_STATUS) remoteCompletionConfirmed = false
+                    }
                 }
             }
             if (status == CATALOG_DEFERRED_STATUS) {
