@@ -27,6 +27,7 @@ private const val MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 private const val PAGED_CATALOG_FORMAT = 3
 private const val MAX_CATALOG_PAGE_BYTES = 1024 * 1024
 private const val MAX_CATALOG_PAGES = 4096
+private const val MAX_PAGES_PREPARED_PER_PULL = 8
 private const val MAX_PAGED_CATALOG_BYTES = 512L * 1024 * 1024
 internal const val CATALOG_DEFERRED_STATUS = 75
 private val enrollmentJson = Json { ignoreUnknownKeys = true }
@@ -438,13 +439,78 @@ private class PullCatalog : CliktCommand(name = "pull") {
                         statusCode = CATALOG_DEFERRED_STATUS,
                     )
                 }
-                activateSnapshot(
-                    indexPath, manifest.header(), manifestDigest,
-                    pagedLocations(manifest, stage, discardInvalidCachedPage = true), manifest.count
-                )
+                val preparedIndex = stage.resolve("$root.prepared.db")
+                val preparedPages = prepareCatalogPages(preparedIndex, stage, manifest, manifestDigest)
+                if (preparedPages < manifest.pages.size) {
+                    throw CliktError("Prepared $preparedPages/${manifest.pages.size} catalog pages for activation.",
+                        statusCode = CATALOG_DEFERRED_STATUS)
+                }
+                activateSnapshot(indexPath, manifest.header(), manifestDigest,
+                    expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size)
+                Files.deleteIfExists(preparedIndex)
                 echo("Local index at revision ${manifest.revision}, received $totalBytes bytes (paged snapshot)")
             }
         }
+    }
+}
+
+private fun prepareCatalogPages(path: Path, directory: Path, manifest: PagedCatalog, manifestDigest: String): Int {
+    require(Files.notExists(path, NOFOLLOW_LINKS) || Files.isRegularFile(path, NOFOLLOW_LINKS)) {
+        "Prepared catalog path is not a regular file"
+    }
+    return DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
+        db.createStatement().use { statement ->
+            statement.executeUpdate("CREATE TABLE IF NOT EXISTS prepared_catalog (id INTEGER PRIMARY KEY, digest TEXT NOT NULL, pages INTEGER NOT NULL, last_path TEXT)")
+            statement.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS incoming_locations (
+                    path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL, verified_at TEXT NOT NULL
+                ) WITHOUT ROWID
+            """.trimIndent())
+        }
+        db.autoCommit = false
+        val checkpoint = db.createStatement().use { statement ->
+            statement.executeQuery("SELECT digest, pages, last_path FROM prepared_catalog WHERE id=1").use { row ->
+                if (row.next() && row.getString(1) == manifestDigest) row.getInt(2) to row.getString(3) else null
+            }
+        }
+        var pages = checkpoint?.first ?: 0
+        var lastPath = checkpoint?.second
+        if (checkpoint == null) {
+            db.createStatement().use { statement ->
+                statement.executeUpdate("DELETE FROM incoming_locations")
+                statement.executeUpdate("DELETE FROM prepared_catalog")
+            }
+            db.prepareStatement("INSERT INTO prepared_catalog VALUES (1, ?, 0, NULL)").use {
+                it.setString(1, manifestDigest)
+                it.executeUpdate()
+            }
+            db.commit()
+        }
+        require(pages in 0..manifest.pages.size && (pages == 0) == (lastPath == null)) { "Invalid prepared catalog cursor" }
+        for (page in manifest.pages.drop(pages).take(MAX_PAGES_PREPARED_PER_PULL)) {
+            val cached = directory.resolve(pageName(manifest.root, page.digest))
+            val entries = readVerifiedPage(cached, page, discardInvalid = true)
+            db.prepareStatement("INSERT INTO incoming_locations VALUES (?,?,?,?)").use { statement ->
+                for (entry in entries) {
+                    validateLocation(entry)
+                    require(lastPath?.let { it < entry.path } != false) { "Catalog pages repeat or reorder paths" }
+                    statement.setString(1, entry.path)
+                    statement.setString(2, entry.sha256)
+                    statement.setLong(3, entry.size)
+                    statement.setString(4, entry.verifiedAt)
+                    statement.addBatch()
+                    lastPath = entry.path
+                }
+                statement.executeBatch()
+            }
+            db.prepareStatement("UPDATE prepared_catalog SET pages=?, last_path=? WHERE id=1").use {
+                it.setInt(1, ++pages)
+                it.setString(2, lastPath)
+                check(it.executeUpdate() == 1)
+            }
+            db.commit()
+        }
+        pages
     }
 }
 
@@ -520,22 +586,20 @@ private fun decodePage(page: CatalogPageRef, payload: String): List<SharedLocati
 private fun PagedCatalog.header(): SharedCatalog =
     SharedCatalog(origin, root, revision, observedAt, false, emptyList())
 
-private fun pagedLocations(
-    manifest: PagedCatalog, directory: Path, discardInvalidCachedPage: Boolean = false,
-): Sequence<SharedLocation> = sequence {
+private fun readVerifiedPage(path: Path, page: CatalogPageRef, discardInvalid: Boolean): List<SharedLocation> = try {
+    require(Files.isRegularFile(path, NOFOLLOW_LINKS)) { "Catalog page is not a regular file" }
+    val bytes = Files.newInputStream(path, NOFOLLOW_LINKS).use { it.readNBytes(page.bytes + 1) }
+    decodePage(page, bytes.decodeToString(throwOnInvalidSequence = true))
+} catch (error: Exception) {
+    if (discardInvalid) runCatching { Files.deleteIfExists(path) }.exceptionOrNull()?.let(error::addSuppressed)
+    throw error
+}
+
+private fun pagedLocations(manifest: PagedCatalog, directory: Path): Sequence<SharedLocation> = sequence {
     var previousPath: String? = null
     for (page in manifest.pages) {
         val path = directory.resolve(pageName(manifest.root, page.digest))
-        val entries = try {
-            require(Files.isRegularFile(path, NOFOLLOW_LINKS)) { "Catalog page is not a regular file" }
-            val bytes = Files.newInputStream(path, NOFOLLOW_LINKS).use { it.readNBytes(page.bytes + 1) }
-            decodePage(page, bytes.decodeToString(throwOnInvalidSequence = true))
-        } catch (error: Exception) {
-            if (discardInvalidCachedPage) {
-                runCatching { Files.deleteIfExists(path) }.exceptionOrNull()?.let(error::addSuppressed)
-            }
-            throw error
-        }
+        val entries = readVerifiedPage(path, page, discardInvalid = false)
         for (entry in entries) {
             validateLocation(entry)
             require(previousPath?.let { it < entry.path } != false) { "Catalog pages repeat or reorder paths" }
@@ -803,8 +867,16 @@ private fun activateSnapshot(
     digest: String,
     locations: Sequence<SharedLocation> = snapshot.locations.asSequence(),
     expectedCount: Int = snapshot.locations.size,
+    preparedIndex: Path? = null,
+    expectedPages: Int = 0,
 ) {
     DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
+        if (preparedIndex != null) {
+            db.prepareStatement("ATTACH DATABASE ? AS prepared").use {
+                it.setString(1, preparedIndex.toAbsolutePath().toString())
+                it.execute()
+            }
+        }
         db.createStatement().use {
             it.execute("PRAGMA busy_timeout=3000")
             it.execute("PRAGMA temp_store=FILE")
@@ -844,30 +916,41 @@ private fun activateSnapshot(
                     }
                 }
             }
-            db.createStatement().use { statement ->
-                statement.execute("""
-                    CREATE TEMP TABLE incoming_locations (
-                        path TEXT PRIMARY KEY, sha256 TEXT NOT NULL,
-                        size INTEGER NOT NULL, verified_at TEXT NOT NULL
-                    ) WITHOUT ROWID
-                """.trimIndent())
-            }
-            db.prepareStatement("INSERT INTO incoming_locations VALUES (?,?,?,?)").use {
-                var inserted = 0
-                for (file in locations) {
-                    it.setString(1, file.path)
-                    it.setString(2, file.sha256)
-                    it.setLong(3, file.size)
-                    it.setString(4, file.verifiedAt)
-                    it.addBatch()
-                    inserted++
-                    if (inserted % 512 == 0) {
-                        it.executeBatch()
-                        it.clearBatch()
-                    }
+            if (preparedIndex == null) {
+                db.createStatement().use { statement ->
+                    statement.execute("""
+                        CREATE TEMP TABLE incoming_locations (
+                            path TEXT PRIMARY KEY, sha256 TEXT NOT NULL,
+                            size INTEGER NOT NULL, verified_at TEXT NOT NULL
+                        ) WITHOUT ROWID
+                    """.trimIndent())
                 }
-                require(inserted == expectedCount) { "Catalog location count did not match manifest" }
-                if (inserted % 512 != 0) it.executeBatch()
+                db.prepareStatement("INSERT INTO incoming_locations VALUES (?,?,?,?)").use {
+                    var inserted = 0
+                    for (file in locations) {
+                        it.setString(1, file.path)
+                        it.setString(2, file.sha256)
+                        it.setLong(3, file.size)
+                        it.setString(4, file.verifiedAt)
+                        it.addBatch()
+                        inserted++
+                        if (inserted % 512 == 0) {
+                            it.executeBatch()
+                            it.clearBatch()
+                        }
+                    }
+                    require(inserted == expectedCount) { "Catalog location count did not match manifest" }
+                    if (inserted % 512 != 0) it.executeBatch()
+                }
+            } else {
+                db.createStatement().use { statement ->
+                    statement.executeQuery("SELECT digest, pages, (SELECT COUNT(*) FROM prepared.incoming_locations) FROM prepared.prepared_catalog WHERE id=1").use {
+                        require(it.next() && it.getString(1) == digest && it.getInt(2) == expectedPages && it.getLong(3) == expectedCount.toLong()) {
+                            "Prepared catalog does not match its manifest"
+                        }
+                    }
+                    statement.execute("CREATE TEMP VIEW incoming_locations AS SELECT path, sha256, size, verified_at FROM prepared.incoming_locations")
+                }
             }
             db.prepareStatement("""
                 DELETE FROM offline_locations WHERE origin=? AND root=?
