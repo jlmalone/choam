@@ -402,27 +402,23 @@ class QueueProcessor(
 
                         val totalFiles = preflight.identicalFiles.size
 
-                        if (metadataOnly.isNotEmpty()) {
-                            // Preflight lacked content-hash PROOF for some files — e.g. a mixed
-                            // tree-diff bucketed unchanged files with null checksums, or the remote
-                            // manifest was metadata-only (contentHash: null). That is "unproven", NOT
-                            // "different". Before refusing a move whose data may well be byte-identical,
-                            // get authoritative proof by re-hashing every file on both sides. This is the
-                            // "if it's byte-for-byte on the other side, delete the source" guarantee:
-                            // trust real SHA-256 over stale/partial manifest state so a genuinely-present
-                            // copy completes instead of looping.
-                            val authoritative = PostTransferVerifier.verifySingleFile(
-                                srcFile, entry.destinationPath, remoteMachine, route
-                            )
-                            if (!authoritative) {
-                                echo("  ${entry.id}: ${metadataOnly.size}/$totalFiles file(s) not confirmed byte-identical at destination — source kept")
-                                failWithBackoff(entry,
-                                    "Move aborted: destination copy not confirmed byte-identical (${metadataOnly.size}/$totalFiles file(s) unproven)")
-                                return SingleResult.FAILED
-                            }
-                            authoritativeComparison = true
-                            echo("  ${entry.id}: $totalFiles file(s) authoritatively verified by SHA-256 at destination")
+                        // A remote manifest may still match after the destination bytes change.
+                        val verified = PostTransferVerifier.verifySingleFile(
+                            srcFile, entry.destinationPath, remoteMachine, route, guard.fingerprint
+                        )
+                        if (!verified) {
+                            val reason = "Destination byte verification failed — source kept"
+                            echo("  ${entry.id}: $reason")
+                            failWithBackoff(entry, reason)
+                            return SingleResult.FAILED
                         }
+                        val cleanupCheck = guard.verifyMoveSourceForCleanup()
+                        if (!cleanupCheck.passed) {
+                            echo("  ${entry.id}: ${cleanupCheck.detail} — source kept")
+                            failWithBackoff(entry, "[SG_VERIFY] ${cleanupCheck.detail}")
+                            return SingleResult.FAILED
+                        }
+                        authoritativeComparison = true
 
                         echo("  ${entry.id}: $totalFiles file(s) verified (size + SHA-256) at destination")
                         Files.deleteIfExists(Path.of(entry.sourcePath))
@@ -610,9 +606,15 @@ class QueueProcessor(
                     }
 
                     val verified = PostTransferVerifier.verifySingleFile(
-                        srcFile, entry.destinationPath, remoteMachine, route
+                        srcFile, entry.destinationPath, remoteMachine, route, guard.fingerprint
                     )
                     if (verified) {
+                        val cleanupCheck = guard.verifyMoveSourceForCleanup()
+                        if (!cleanupCheck.passed) {
+                            echo("  ${entry.id}: ${cleanupCheck.detail} — source kept")
+                            failWithBackoff(entry, "[SG_VERIFY] ${cleanupCheck.detail}", bytes)
+                            return SingleResult.FAILED
+                        }
                         Files.deleteIfExists(Path.of(entry.sourcePath))
                         // For SQLite MOVE: also delete WAL and SHM
                         if (SourceGuard.isSqlite(entry.sourcePath)) {

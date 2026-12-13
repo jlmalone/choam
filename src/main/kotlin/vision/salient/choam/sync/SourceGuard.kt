@@ -4,6 +4,7 @@ import mu.KotlinLogging
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
@@ -174,7 +175,8 @@ class SourceGuard private constructor(
 
             return if (mode == TransferMode.MOVE) {
                 // MOVE: full SHA-256 — non-negotiable
-                SourceFingerprint(mtime, size, sha256(file))
+                val key = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
+                SourceFingerprint(mtime, size, sha256(file), key)
             } else {
                 // COPY: mtime + size only — no doubling source I/O
                 SourceFingerprint(mtime, size, sha256 = null)
@@ -288,6 +290,28 @@ class SourceGuard private constructor(
         return VerifyResult(true, "Source unchanged")
     }
 
+    /** Recheck the guarded source after remote byte verification, just before cleanup. */
+    fun verifyMoveSourceForCleanup(): VerifyResult {
+        if (mode != TransferMode.MOVE || fingerprint.sha256 == null || fingerprint.fileKey == null) {
+            return VerifyResult(false, "Source lacks a guarded regular-file digest")
+        }
+        val path = Path.of(sourcePath)
+        if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) {
+            return VerifyResult(false, "Source is no longer a regular file")
+        }
+        val contents = verifySourceUnchanged()
+        if (!contents.passed) return contents
+        val quiescence = verifySqliteMoveQuiescent()
+        if (!quiescence.passed) return quiescence
+        val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        if (!attributes.isRegularFile || attributes.fileKey() != fingerprint.fileKey ||
+            attributes.size() != fingerprint.size || attributes.lastModifiedTime().toInstant() != fingerprint.mtime
+        ) {
+            return VerifyResult(false, "Source identity or metadata changed before cleanup")
+        }
+        return VerifyResult(true, "Guarded source revalidated")
+    }
+
     private fun verifyDirectoryUnchanged(dir: File): VerifyResult {
         // Re-compute directory fingerprint and compare
         val currentFingerprint = recordDirectoryFingerprint(dir, mode)
@@ -398,7 +422,8 @@ class SourceGuard private constructor(
 data class SourceFingerprint(
     val mtime: Instant,
     val size: Long,
-    val sha256: String?
+    val sha256: String?,
+    val fileKey: Any? = null
 ) {
     override fun toString(): String {
         val hashStr = sha256?.let { ", sha256=${it.take(16)}..." } ?: ""

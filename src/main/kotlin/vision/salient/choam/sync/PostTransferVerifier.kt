@@ -43,7 +43,8 @@ object PostTransferVerifier {
         localFile: File,
         remotePath: String,
         machine: MachineProfile,
-        route: NetworkRoute
+        route: NetworkRoute,
+        sourceFingerprint: SourceFingerprint? = null
     ): Boolean {
         val user = machine.sshUser ?: run {
             logger.warn { "No SSH user for ${machine.name} — cannot verify" }
@@ -57,12 +58,11 @@ object PostTransferVerifier {
 
         val portArgs = if (port != 22) listOf("-p", "$port") else emptyList()
         val script = """
-            SIZE=${'$'}(stat -f '%z' '$escapedPath' 2>/dev/null || stat -c '%s' '$escapedPath' 2>/dev/null)
-            HASH=${'$'}(shasum -a 256 '$escapedPath' 2>/dev/null | cut -d' ' -f1)
-            if [ -z "${'$'}HASH" ]; then
-                HASH=${'$'}(sha256sum '$escapedPath' 2>/dev/null | cut -d' ' -f1)
-            fi
-            echo "${'$'}SIZE|${'$'}HASH"
+            [ -f '$escapedPath' ] && [ ! -L '$escapedPath' ] || exit 1
+            SIZE=${'$'}(stat -f '%z' '$escapedPath' 2>/dev/null || stat -c '%s' '$escapedPath' 2>/dev/null) || exit 1
+            HASH=${'$'}(shasum -a 256 < '$escapedPath' 2>/dev/null) ||
+                HASH=${'$'}(sha256sum < '$escapedPath' 2>/dev/null) || exit 1
+            printf '%s|%s\n' "${'$'}SIZE" "${'$'}{HASH%% *}"
         """.trimIndent()
 
         val cmd = lowPriority(
@@ -93,7 +93,7 @@ object PostTransferVerifier {
             }
 
             val parts = output.lines().last().trim().split("|")
-            if (parts.size < 2) {
+            if (parts.size != 2) {
                 logger.warn { "Single-file verification: unparsable output for ${localFile.name}: $output" }
                 return false
             }
@@ -105,8 +105,9 @@ object PostTransferVerifier {
                 logger.warn { "Single-file verification: invalid remote size for ${localFile.name}: ${parts[0]}" }
                 return false
             }
-            if (remoteSize != localFile.length()) {
-                logger.warn { "Single-file verification: size mismatch for ${localFile.name}: local=${localFile.length()}, remote=$remoteSize" }
+            val expectedSize = sourceFingerprint?.size ?: localFile.length()
+            if (remoteSize != expectedSize) {
+                logger.warn { "Single-file verification: size mismatch for ${localFile.name}: expected=$expectedSize, remote=$remoteSize" }
                 return false
             }
             if (remoteHash == null) {
@@ -114,13 +115,14 @@ object PostTransferVerifier {
                 return false
             }
 
-            val localHash = computeSha256(localFile)
+            val localHash = if (sourceFingerprint == null) computeSha256(localFile)
+                else sourceFingerprint.sha256 ?: return false
             if (localHash != remoteHash) {
                 logger.warn { "HASH MISMATCH for ${localFile.name}: local=$localHash, remote=$remoteHash — possible corruption" }
                 return false
             }
 
-            logger.info { "Verified: ${localFile.name} (size=${localFile.length()}, sha256=${localHash.take(12)}...)" }
+            logger.info { "Verified: ${localFile.name} (size=$expectedSize, sha256=${localHash.take(12)}...)" }
             true
         } catch (e: Exception) {
             logger.warn { "Single-file verification failed for ${localFile.name}: ${e.message}" }

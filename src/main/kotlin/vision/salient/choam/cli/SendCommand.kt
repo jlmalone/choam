@@ -397,9 +397,15 @@ class SendCommand : CliktCommand(
 
                             // Verify remote file by size + SHA-256 before deleting
                             val verified = PostTransferVerifier.verifySingleFile(
-                                srcFile, destPath, remoteMachine, route
+                                srcFile, destPath, remoteMachine, route, guard.fingerprint
                             )
                             if (verified) {
+                                val cleanupCheck = guard.verifyMoveSourceForCleanup()
+                                if (!cleanupCheck.passed) {
+                                    echo("  ${cleanupCheck.detail} — source kept")
+                                    errors++
+                                    continue
+                                }
                                 Files.deleteIfExists(Path.of(src))
                                 // For SQLite MOVE: also delete WAL and SHM
                                 if (SourceGuard.isSqlite(src)) {
