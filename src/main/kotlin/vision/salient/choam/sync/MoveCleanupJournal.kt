@@ -271,10 +271,14 @@ internal class MoveCleanupJournal(
         val observed = sourceMachine?.let {
             MoveRegistryReconciler.observeDestination(registry, destinationMachine, destination, guard.fingerprint)
         }
-        val removal = remove(guard, destinationMachine, destination, queueEntryId, sourceMachine)
+        val attempt = UUID.randomUUID().toString()
+        val removal = remove(guard, destinationMachine, destination, queueEntryId, sourceMachine, attempt)
         val registryResult = if (removal.passed && sourceMachine != null) {
-            MoveRegistryReconciler.reconcile(
+            val result = MoveRegistryReconciler.reconcile(
                 registry, sourceMachine, guard.sourcePath, destinationMachine, destination, guard.fingerprint
+            )
+            if (result.passed) result else VerifyResult(
+                false, "${result.detail}. Inspect with choam move-cleanup $attempt."
             )
         } else observed
         return CleanupResult(removal, registryResult)
@@ -287,11 +291,21 @@ internal class MoveCleanupJournal(
         destinationPath: String,
         queueEntryId: String? = null,
         registrySourceMachine: String? = null
+    ): VerifyResult = remove(
+        guard, destinationMachine, destinationPath, queueEntryId, registrySourceMachine, UUID.randomUUID().toString()
+    )
+
+    private fun remove(
+        guard: SourceGuard,
+        destinationMachine: String,
+        destinationPath: String,
+        queueEntryId: String?,
+        registrySourceMachine: String?,
+        attempt: String,
     ): VerifyResult {
         val fingerprint = guard.fingerprint
         val digest = fingerprint.sha256 ?: return VerifyResult(false, "Missing cleanup source digest")
         val fileKey = fingerprint.fileKey ?: return VerifyResult(false, "Missing cleanup source identity")
-        val attempt = UUID.randomUUID().toString()
         val source = Path.of(guard.sourcePath).toAbsolutePath()
         if (source != source.normalize()) return VerifyResult(false, "Cleanup requires a normalized source path")
         val sourceParentKey = moveSourceParentKey(source)

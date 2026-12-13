@@ -356,7 +356,10 @@ class QueueProcessor(
                     val cleanup = journal.removeAndReconcile(
                         fileGuard, localMachine.name.takeUnless { entry.noCatalog }, remoteMachine.name, remoteFile, entry.id
                     )
-                    if (cleanup.registry?.passed == false) registryPending++
+                    cleanup.registry?.takeUnless { it.passed }?.let {
+                        registryPending++
+                        if (registryPending == 1) echo("  ${entry.id}: first registry issue: ${it.detail}")
+                    }
                     if (!cleanup.removal.passed) {
                         val registryDetail = cleanup.registry?.takeIf { !it.passed }?.let { "; registry pending: ${it.detail}" }.orEmpty()
                         return VerifyResult(false, "Directory MOVE cleanup stopped after $removed files: ${cleanup.removal.detail}$registryDetail")
