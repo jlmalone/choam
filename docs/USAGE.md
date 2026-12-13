@@ -168,6 +168,13 @@ finishes. Subsequent maintenance removes retired rows in the same
 bounded batches. The active revision remains searchable throughout
 staging and cleanup.
 
+A withdrawal snapshot hides an indexed root at commit when the
+index already uses revision slots or the root exceeds 8,192 rows.
+Maintenance pulls and repeated local withdrawal commands reclaim
+the hidden rows in batches. A committed withdrawal therefore means
+the root is gone from catalog results, while local cache cleanup may
+still be pending.
+
 This path upgrades the local SQLite schema. A writer that predates
 revision-based activation needs a separate compatible index. Preserve
 the existing index and rebuild a compatible copy from published

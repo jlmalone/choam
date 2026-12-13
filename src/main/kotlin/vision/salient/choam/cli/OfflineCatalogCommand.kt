@@ -243,6 +243,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     require(withdraw) { "Withdrawn roots must be enrolled under a new root ID" }
                     val digest = requireNotNull(publishedEnvelope).digest
                     activateSnapshot(Path.of(index), previous, digest)
+                    reapRetiredCatalogRows(Path.of(index), previous.origin, previous.root)
                     writePublication(directory.resolve("${previous.root}.head"), "${previous.revision} $digest")
                     return
                 }
@@ -355,7 +356,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     echo("Published paged catalog revision $revision")
                     return
                 }
-                val delta = previous?.takeIf { publishedEnvelope?.format == 1 }
+                val delta = previous?.takeIf { !snapshot.withdrawn && publishedEnvelope?.format == 1 }
                     ?.let { createDelta(it, snapshot, digest(payload)) }
                 if (delta != null) {
                     val encoded = encodeEnvelope(2, Json.encodeToString(CatalogDelta.serializer(), delta))
@@ -376,6 +377,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 } else {
                     activateSnapshot(localIndex, snapshot, digest(payload))
                 }
+                if (snapshot.withdrawn) reapRetiredCatalogRows(localIndex, snapshot.origin, snapshot.root)
                 publishFreshness(digest(payload))
                 echo("Published revision $revision")
             }
@@ -1911,6 +1913,10 @@ private fun enableCatalogGenerations(db: Connection) {
 
 private fun selectCatalogGeneration(db: Connection, origin: String, root: String, slot: String, retired: String) {
     recordRetiredCatalogSlot(db, origin, root, retired)
+    writeCatalogSlot(db, origin, root, slot)
+}
+
+private fun writeCatalogSlot(db: Connection, origin: String, root: String, slot: String) {
     db.prepareStatement("INSERT OR REPLACE INTO offline_root_slots VALUES (?,?,?)").use {
         it.setString(1, origin)
         it.setString(2, root)
@@ -1929,20 +1935,63 @@ private fun recordRetiredCatalogSlot(db: Connection, origin: String, root: Strin
 }
 
 /** Return true when this transaction removed a batch from an inactive slot. */
-private fun retireCatalogBatch(db: Connection, origin: String, root: String): Boolean {
-    val retired = db.prepareStatement("SELECT slot FROM offline_retired_root_slots WHERE origin=? AND root=?").use {
+private fun retireCatalogBatch(db: Connection, origin: String, root: String): Boolean =
+    retireCatalogBatchFrom(db, origin, root, "offline_retired_root_slots") ||
+        hasWithdrawalSlots(db) && retireCatalogBatchFrom(db, origin, root, "offline_withdrawal_slots")
+
+private fun retireCatalogBatchFrom(db: Connection, origin: String, root: String, table: String): Boolean {
+    val retired = db.prepareStatement("SELECT slot FROM $table WHERE origin=? AND root=?").use {
         it.setString(1, origin)
         it.setString(2, root)
         it.executeQuery().use { row -> if (row.next()) row.getString(1) else null }
     } ?: return false
     check(retired != storageRoot(db, GENERATION_STORAGE, origin, root)) { "Cannot prune an active catalog slot" }
     if (purgePendingRootBatch(db, origin, retired) != 0) return true
-    db.prepareStatement("DELETE FROM offline_retired_root_slots WHERE origin=? AND root=?").use {
+    db.prepareStatement("DELETE FROM $table WHERE origin=? AND root=?").use {
         it.setString(1, origin)
         it.setString(2, root)
         it.executeUpdate()
     }
     return false
+}
+
+private fun hasWithdrawalSlots(db: Connection): Boolean = db.createStatement().use {
+    it.executeQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='offline_withdrawal_slots'").use { rows -> rows.next() }
+}
+
+private fun retireWithdrawnCatalog(
+    db: Connection, snapshot: SharedCatalog, digest: String, storage: String, slot: String,
+): Boolean {
+    if (storage != GENERATION_STORAGE) {
+        val indexed = db.createStatement().use {
+            it.executeQuery("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='offline_path_insert'").use { rows -> rows.next() }
+        }
+        if (!indexed) return false
+        val large = db.prepareStatement("SELECT 1 FROM $storage WHERE origin=? AND root=? LIMIT 1 OFFSET 8192").use {
+            it.setString(1, snapshot.origin)
+            it.setString(2, slot)
+            it.executeQuery().use { rows -> rows.next() }
+        }
+        if (!large) return false
+        enableCatalogGenerations(db)
+    }
+    // A withdrawal can arrive while another slot is still being retired.
+    db.createStatement().use {
+        it.execute("""
+            CREATE TABLE IF NOT EXISTS offline_withdrawal_slots (
+                origin TEXT NOT NULL, root TEXT NOT NULL, slot TEXT NOT NULL, PRIMARY KEY(origin, root)
+            )
+        """.trimIndent())
+    }
+    db.prepareStatement("INSERT INTO offline_withdrawal_slots VALUES (?,?,?)").use {
+        it.setString(1, snapshot.origin)
+        it.setString(2, snapshot.root)
+        it.setString(3, slot)
+        it.executeUpdate()
+    }
+    writeCatalogSlot(db, snapshot.origin, snapshot.root, generationSlot(snapshot.root, digest))
+    writeActiveCatalogRoot(db, snapshot, digest, clearPending = false)
+    return true
 }
 
 private fun reapRetiredCatalogRows(path: Path, origin: String, root: String) {
@@ -2095,16 +2144,20 @@ private fun activateSnapshot(
             require(current == null || alreadyActive || snapshot.revision > current.revision && !current.withdrawn) {
                 "Stale, conflicting, or withdrawn snapshot"
             }
-            if (current == null && hasPendingRootTable(db)) {
-                val pending = readPendingRoot(db, snapshot.origin, snapshot.root)
-                requireCompatiblePendingRoot(pending, snapshot.revision, digest)
-                if (pending != null && purgePendingRootBatch(db, snapshot.origin, snapshot.root) != 0) {
-                    savePendingRoot(db, snapshot, digest, "", -1)
-                    if (expired()) throw catalogPullDeferred()
-                    db.createStatement().use { it.execute("COMMIT") }
-                    deferredAfterPurge = true
-                    return@use
-                }
+            val pending = if (current == null && hasPendingRootTable(db)) readPendingRoot(db, snapshot.origin, snapshot.root) else null
+            requireCompatiblePendingRoot(pending, snapshot.revision, digest)
+            if (!alreadyActive && snapshot.withdrawn && retireWithdrawnCatalog(db, snapshot, digest, storage, slot)) {
+                beforeCommit(db)
+                if (expired()) throw catalogPullDeferred()
+                db.createStatement().use { it.execute("COMMIT") }
+                return
+            }
+            if (pending != null && purgePendingRootBatch(db, snapshot.origin, snapshot.root) != 0) {
+                savePendingRoot(db, snapshot, digest, "", -1)
+                if (expired()) throw catalogPullDeferred()
+                db.createStatement().use { it.execute("COMMIT") }
+                deferredAfterPurge = true
+                return@use
             }
             if (alreadyActive) {
                 ensurePathSearchIndex(db)
