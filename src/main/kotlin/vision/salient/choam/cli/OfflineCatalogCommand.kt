@@ -16,6 +16,8 @@ import vision.salient.sietch.core.ObservationSourceKind
 import vision.salient.sietch.core.PublishedObservationValidation
 import vision.salient.sietch.core.readPublishedObservationValidation
 import java.nio.file.Files
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.FileSystemException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
@@ -579,6 +581,8 @@ private class PullCatalog : CliktCommand(name = "pull") {
             channel.lock().use {
                 val preparedIndex = stage.resolve("$root.prepared.$manifestDigest.db")
                 retireSupersededPreparation(stage, root, preparedIndex.fileName.toString())
+                val seed = stage.resolve("$root.seed.$manifestDigest.db")
+                retireSupersededPreparation(stage, root, seed.fileName.toString(), kind = "seed")
                 val wanted = manifest.pages.map { pageName(root, it.digest) }.toSet()
                 Files.newDirectoryStream(stage, "$root.page.*.json").use { paths ->
                     paths.filter { it.fileName.toString() !in wanted }.forEach { Files.delete(it) }
@@ -604,6 +608,17 @@ private class PullCatalog : CliktCommand(name = "pull") {
                         available++
                     }
                 }
+                if (Files.notExists(indexPath, NOFOLLOW_LINKS)) {
+                    val ready = prepareInitialCatalog(seed, stage, manifest, manifestDigest, receipt, ::checkPullTime)
+                    if (!ready) throw CliktError("Initial catalog index is still being staged. Received $totalBytes bytes.",
+                        statusCode = CATALOG_DEFERRED_STATUS)
+                    checkPullTime()
+                    if (installInitialCatalog(indexPath, seed)) {
+                        echo("Local index at revision ${manifest.revision}, received $totalBytes bytes (initial paged catalog)")
+                        return
+                    }
+                }
+                Files.deleteIfExists(seed)
                 val preparedPages = prepareCatalogPages(preparedIndex, stage, manifest, manifestDigest, ::checkPullTime)
                 if (preparedPages < manifest.pages.size) {
                     throw CliktError(
@@ -632,8 +647,8 @@ internal fun hasPreparedCatalogActivation(indexPath: Path, root: String): Boolea
 private fun catalogPullDeferred() = CliktError("Catalog pull reached its time budget. Active revision preserved.",
     statusCode = CATALOG_DEFERRED_STATUS)
 
-private fun retireSupersededPreparation(directory: Path, root: String, active: String) {
-    val prefix = "$root.prepared."
+private fun retireSupersededPreparation(directory: Path, root: String, active: String, kind: String = "prepared") {
+    val prefix = "$root.$kind."
     val activeFiles = setOf(active, "$active-journal")
     Files.newDirectoryStream(directory, "$prefix*").use { files ->
         for (file in files) {
@@ -645,6 +660,112 @@ private fun retireSupersededPreparation(directory: Path, root: String, active: S
                 Files.isRegularFile(file, NOFOLLOW_LINKS)
             ) Files.deleteIfExists(file)
         }
+    }
+}
+
+private fun installInitialCatalog(indexPath: Path, seed: Path): Boolean {
+    if (Files.exists(seed.resolveSibling("${seed.fileName}-journal"), NOFOLLOW_LINKS) ||
+        Files.exists(seed.resolveSibling("${seed.fileName}-wal"), NOFOLLOW_LINKS)
+    ) return false
+    return try {
+        // Hard link creation is atomic and cannot replace a concurrently
+        // created index. The staging directory is a sibling of the live file.
+        Files.createLink(indexPath, seed)
+        Files.deleteIfExists(seed)
+        true
+    } catch (_: FileAlreadyExistsException) {
+        false
+    } catch (_: UnsupportedOperationException) {
+        false
+    } catch (_: FileSystemException) {
+        false
+    }
+}
+
+private fun prepareInitialCatalog(
+    path: Path, directory: Path, manifest: PagedCatalog, manifestDigest: String,
+    receipt: CatalogScanReceipt?, checkTime: () -> Unit,
+): Boolean {
+    checkTime()
+    require(Files.notExists(path, NOFOLLOW_LINKS) || Files.isRegularFile(path, NOFOLLOW_LINKS) &&
+        (Files.getAttribute(path, "unix:nlink", NOFOLLOW_LINKS) as Number).toInt() == 1
+    ) { "Initial catalog stage is unavailable or still linked to another index" }
+    return DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
+        db.createStatement().use { statement ->
+            statement.executeQuery("PRAGMA journal_mode=DELETE").use {
+                require(it.next() && it.getString(1).equals("delete", ignoreCase = true))
+            }
+        }
+        db.autoCommit = false
+        ensureOfflineCatalogTables(db)
+        ensurePathSearchIndex(db)
+        db.createStatement().use {
+            it.execute("""
+                CREATE TABLE IF NOT EXISTS initial_catalog_progress (
+                    id INTEGER PRIMARY KEY, digest TEXT NOT NULL, pages INTEGER NOT NULL, last_path TEXT
+                )
+            """.trimIndent())
+        }
+        val active = cursor(db, manifest.origin, manifest.root)
+        if (active != null) {
+            require(active == CatalogCursor(manifest.revision, manifestDigest, false)) { "Initial catalog stage identity changed" }
+            return@use true
+        }
+        val progress = db.createStatement().use { statement ->
+            statement.executeQuery("SELECT digest, pages, last_path FROM initial_catalog_progress WHERE id=1").use {
+                if (!it.next()) null else {
+                    require(it.getString(1) == manifestDigest)
+                    it.getInt(2) to it.getString(3)
+                }
+            }
+        }
+        var pages = progress?.first ?: 0
+        var lastPath = progress?.second
+        require(pages in 0..manifest.pages.size && (pages == 0) == (lastPath == null))
+        for (page in manifest.pages.asSequence().drop(pages).take(MAX_PAGES_PREPARED_PER_PULL)) {
+            checkTime()
+            val cached = directory.resolve(pageName(manifest.root, page.digest))
+            if (Files.notExists(cached, NOFOLLOW_LINKS)) break
+            val entries = readVerifiedPage(cached, page, discardInvalid = true)
+            db.prepareStatement("INSERT INTO offline_locations VALUES (?,?,?,?,?,?)").use { statement ->
+                for (entry in entries) {
+                    validateLocation(entry)
+                    require(lastPath?.let { it < entry.path } != false) { "Catalog pages repeat or reorder paths" }
+                    statement.setString(1, manifest.origin)
+                    statement.setString(2, manifest.root)
+                    statement.setString(3, entry.path)
+                    statement.setString(4, entry.sha256)
+                    statement.setLong(5, entry.size)
+                    statement.setString(6, entry.verifiedAt)
+                    statement.addBatch()
+                    lastPath = entry.path
+                }
+                statement.executeBatch()
+            }
+            db.prepareStatement("INSERT OR REPLACE INTO initial_catalog_progress VALUES (1,?,?,?)").use {
+                it.setString(1, manifestDigest)
+                it.setInt(2, ++pages)
+                it.setString(3, lastPath)
+                check(it.executeUpdate() == 1)
+            }
+            checkTime()
+            db.commit()
+        }
+        if (pages != manifest.pages.size) return@use false
+        checkTime()
+        writeActiveCatalogRoot(db, manifest.header(), manifestDigest)
+        if (receipt != null && receipt.origin == manifest.origin && receipt.root == manifest.root &&
+            receipt.revision == manifest.revision && receipt.digest == manifestDigest
+        ) {
+            val time = runCatching { Instant.parse(receipt.validatedAt) }.getOrNull()
+            if (time != null && time > Instant.EPOCH && !time.isAfter(Instant.now())) {
+                recordCatalogFreshness(db, receipt, time, peer = true)
+            }
+        }
+        db.createStatement().use { it.execute("DROP TABLE initial_catalog_progress") }
+        checkTime()
+        db.commit()
+        true
     }
 }
 
@@ -1116,6 +1237,38 @@ private fun ensurePathSearchIndex(db: Connection) {
     }
 }
 
+private fun ensureOfflineCatalogTables(db: Connection) {
+    db.createStatement().use {
+        it.execute("""
+            CREATE TABLE IF NOT EXISTS offline_roots (
+                origin TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL,
+                observed_at TEXT NOT NULL, exchanged_at TEXT NOT NULL, digest TEXT NOT NULL,
+                withdrawn INTEGER NOT NULL, PRIMARY KEY(origin, root)
+            )
+        """.trimIndent())
+        it.execute("""
+            CREATE TABLE IF NOT EXISTS offline_locations (
+                origin TEXT NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
+                size INTEGER NOT NULL, verified_at TEXT NOT NULL, PRIMARY KEY(origin, root, path)
+            )
+        """.trimIndent())
+        it.execute("CREATE INDEX IF NOT EXISTS offline_locations_content ON offline_locations(sha256)")
+    }
+}
+
+private fun writeActiveCatalogRoot(db: Connection, snapshot: SharedCatalog, digest: String) {
+    db.prepareStatement("INSERT OR REPLACE INTO offline_roots VALUES (?,?,?,?,?,?,?)").use {
+        it.setString(1, snapshot.origin)
+        it.setString(2, snapshot.root)
+        it.setLong(3, snapshot.revision)
+        it.setString(4, snapshot.observedAt)
+        it.setString(5, Instant.now().toString())
+        it.setString(6, digest)
+        it.setInt(7, if (snapshot.withdrawn) 1 else 0)
+        it.executeUpdate()
+    }
+}
+
 private fun applyLocationChanges(db: Connection, delta: CatalogDelta): Int {
     var changed = 0
     db.prepareStatement("DELETE FROM offline_locations WHERE origin=? AND root=? AND path=?").use {
@@ -1199,22 +1352,7 @@ private fun activateSnapshot(
             if (deadline != null) ProgressHandler.setHandler(db, 1_000, object : ProgressHandler() {
                 override fun progress(): Int = if (expired()) 1 else 0
             })
-            db.createStatement().use {
-                it.execute("""
-                    CREATE TABLE IF NOT EXISTS offline_roots (
-                        origin TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL,
-                        observed_at TEXT NOT NULL, exchanged_at TEXT NOT NULL, digest TEXT NOT NULL,
-                        withdrawn INTEGER NOT NULL, PRIMARY KEY(origin, root)
-                    )
-                """.trimIndent())
-                it.execute("""
-                    CREATE TABLE IF NOT EXISTS offline_locations (
-                        origin TEXT NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
-                        size INTEGER NOT NULL, verified_at TEXT NOT NULL, PRIMARY KEY(origin, root, path)
-                    )
-                """.trimIndent())
-                it.execute("CREATE INDEX IF NOT EXISTS offline_locations_content ON offline_locations(sha256)")
-            }
+            ensureOfflineCatalogTables(db)
             val alreadyActive = db.prepareStatement("SELECT revision, digest, withdrawn FROM offline_roots WHERE origin=? AND root=?").use {
                 it.setString(1, snapshot.origin)
                 it.setString(2, snapshot.root)
@@ -1301,16 +1439,7 @@ private fun activateSnapshot(
                 it.setString(2, snapshot.root)
                 it.executeUpdate()
             }
-            db.prepareStatement("INSERT OR REPLACE INTO offline_roots VALUES (?,?,?,?,?,?,?)").use {
-                it.setString(1, snapshot.origin)
-                it.setString(2, snapshot.root)
-                it.setLong(3, snapshot.revision)
-                it.setString(4, snapshot.observedAt)
-                it.setString(5, Instant.now().toString())
-                it.setString(6, digest)
-                it.setInt(7, if (snapshot.withdrawn) 1 else 0)
-                it.executeUpdate()
-            }
+            writeActiveCatalogRoot(db, snapshot, digest)
             // For a new index, populate the search index in bulk after loading
             // the active rows. Existing indexes are maintained by their triggers.
             ensurePathSearchIndex(db)
