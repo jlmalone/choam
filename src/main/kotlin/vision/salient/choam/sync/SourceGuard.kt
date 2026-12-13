@@ -6,10 +6,10 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.OpenOption
 import java.nio.file.Path
 import java.nio.file.SecureDirectoryStream
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.attribute.BasicFileAttributeView
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
@@ -356,16 +356,31 @@ class SourceGuard private constructor(
         }
         var stageParentKey: String? = null
         return try {
-            Files.createDirectory(staged.parent, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
-            stageParentKey = moveSourceParentKey(staged)
-            if (stageParentKey == null || moveSourceParentKey(path) != parentKey) {
-                return VerifyResult(false, "Source or staging parent could not be confirmed")
+            Files.newDirectoryStream(path.parent).use { stream ->
+                val sourceDirectory = stream as? SecureDirectoryStream<Path>
+                    ?: return VerifyResult(false, "The filesystem provider cannot safely stage through an open directory. Source retained.")
+                if (sourceDirectory.directoryKey() != parentKey || moveSourceParentKey(path) != parentKey) {
+                    return VerifyResult(false, "The source parent changed before staging. Source retained.")
+                }
+                Files.createDirectory(staged.parent, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+                sourceDirectory.newDirectoryStream(staged.parent.fileName, NOFOLLOW_LINKS).use { stageDirectory ->
+                    val key = stageDirectory.directoryKey()
+                    if (key == null || moveSourceParentKey(staged) != key) {
+                        return VerifyResult(false, "The staging parent could not be confirmed. Source retained.")
+                    }
+                    stageParentKey = key
+                    if (!recordStageParent(key) || moveSourceParentKey(staged) != key ||
+                        moveSourceParentKey(path) != parentKey || moveIdentity(path) != fingerprint.copy(sha256 = null) ||
+                        !sourceDirectory.entryAttributes(path.fileName).matchesMoveEntry(fingerprint)
+                    ) return VerifyResult(false, "Source or staging directory changed, or staging could not be recorded. Source retained.")
+                    try {
+                        stageDirectory.entryAttributes(staged.fileName)
+                        return VerifyResult(false, "Staging path is occupied. Source retained.")
+                    } catch (_: NoSuchFileException) {
+                        sourceDirectory.move(path.fileName, stageDirectory, staged.fileName)
+                    }
+                }
             }
-            if (!recordStageParent(stageParentKey) || moveSourceParentKey(staged) != stageParentKey ||
-                moveSourceParentKey(path) != parentKey || !Files.notExists(staged, NOFOLLOW_LINKS) ||
-                moveIdentity(path) != fingerprint.copy(sha256 = null)
-            ) return VerifyResult(false, "Source or staging directory changed, or staging could not be recorded. Source retained.")
-            Files.move(path, staged, ATOMIC_MOVE)
             val actual = captureMoveFingerprint(staged)
             // Rename can change ctime. The staged object must retain the original inode and bytes.
             if (actual.copy(changeTime = fingerprint.changeTime) != fingerprint) {
@@ -383,13 +398,8 @@ class SourceGuard private constructor(
             Files.newDirectoryStream(staged.parent).use { stream ->
                 val directory = stream as? SecureDirectoryStream<Path>
                     ?: return VerifyResult(false, "The filesystem provider cannot safely unlink through an open directory. Retained at $staged")
-                val heldParent = directory.getFileAttributeView(BasicFileAttributeView::class.java).readAttributes()
-                val entry = directory.getFileAttributeView(
-                    staged.fileName, BasicFileAttributeView::class.java, NOFOLLOW_LINKS,
-                ).readAttributes()
-                if (heldParent.fileKey()?.toString() != stageParentKey || !entry.isRegularFile ||
-                    entry.fileKey() != actual.fileKey || entry.size() != actual.size ||
-                    entry.lastModifiedTime().toInstant() != actual.mtime ||
+                if (directory.directoryKey() != stageParentKey ||
+                    !directory.entryAttributes(staged.fileName).matchesMoveEntry(actual) ||
                     moveSourceParentKey(staged) != stageParentKey || moveIdentity(staged) != actual.copy(sha256 = null)
                 ) return VerifyResult(false, "The open staging directory or its file changed. Retained at $staged")
                 directory.deleteFile(staged.fileName)
@@ -408,6 +418,16 @@ class SourceGuard private constructor(
             }
         }
     }
+
+    private fun SecureDirectoryStream<Path>.directoryKey(): String? =
+        getFileAttributeView(BasicFileAttributeView::class.java).readAttributes().fileKey()?.toString()
+
+    private fun SecureDirectoryStream<Path>.entryAttributes(name: Path): BasicFileAttributes =
+        getFileAttributeView(name, BasicFileAttributeView::class.java, NOFOLLOW_LINKS).readAttributes()
+
+    private fun BasicFileAttributes.matchesMoveEntry(expected: SourceFingerprint): Boolean =
+        isRegularFile && fileKey() == expected.fileKey && size() == expected.size &&
+            lastModifiedTime().toInstant() == expected.mtime
 
     private fun sqliteSidecarsAbsent(): Boolean =
         !isSqlite(sourcePath) || listOf("-wal", "-shm", "-journal").all {
