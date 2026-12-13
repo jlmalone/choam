@@ -693,37 +693,44 @@ private class PullCatalog : CliktCommand(name = "pull") {
                         return
                     }
                 }
-                retireSupersededPreparation(stage, root, preparedIndex.fileName.toString())
                 val seed = stage.resolve("$root.seed.$manifestDigest.db")
-                retireSupersededPreparation(stage, root, seed.fileName.toString(), kind = "seed")
-                val wanted = manifest.pages.map { pageName(root, it.digest) }.toSet()
-                Files.newDirectoryStream(stage, "$root.page.*.json").use { paths ->
-                    paths.filter { it.fileName.toString() !in wanted }.forEach { Files.delete(it) }
+                val cacheHead = stage.resolve("$root.cache-head")
+                if (!Files.isRegularFile(cacheHead, NOFOLLOW_LINKS) || readBounded(cacheHead) != manifestDigest) {
+                    retireSupersededPreparation(stage, root, preparedIndex.fileName.toString())
+                    retireSupersededPreparation(stage, root, seed.fileName.toString(), kind = "seed")
+                    val wanted = manifest.pages.map { pageName(root, it.digest) }.toSet()
+                    Files.newDirectoryStream(stage, "$root.page.*.json").use { paths ->
+                        paths.filter { it.fileName.toString() !in wanted }.forEach { Files.delete(it) }
+                    }
+                    writePublication(cacheHead, manifestDigest)
                 }
-                var available = 0
+                val fallback = stage.resolve("$root.seed-fallback")
+                val useSeed = Files.notExists(indexPath, NOFOLLOW_LINKS) &&
+                    (!Files.isRegularFile(fallback, NOFOLLOW_LINKS) || readBounded(fallback) != manifestDigest)
+                val prepared = try {
+                    preparedPageOffset(if (useSeed) seed else preparedIndex, manifest, manifestDigest, useSeed)
+                } catch (failure: SQLException) {
+                    if (!failure.isIndexContention()) throw failure
+                    throw CliktError("Catalog preparation is busy.", statusCode = CATALOG_DEFERRED_STATUS)
+                }
                 var fetched = 0
                 var totalBytes = manifestBytes
-                for (page in manifest.pages) {
+                for (page in manifest.pages.asSequence().drop(prepared).take(MAX_PAGES_PREPARED_PER_PULL)) {
+                    checkPullTime()
                     val name = pageName(root, page.digest)
                     val path = stage.resolve(name)
                     // This only counts downloaded candidates. Preparation verifies every page digest.
                     val alreadyStaged = Files.isRegularFile(path, NOFOLLOW_LINKS) &&
                         Files.size(path) == page.bytes.toLong()
-                    if (alreadyStaged) {
-                        available++
-                    } else if (fetched < 4 && totalBytes + page.bytes <= MAX_SNAPSHOT_BYTES) {
-                        val received = fetch("nice -n 19 /bin/cat \"\$HOME/.sietch/shared/$name\"", page.bytes)
-                        val payload = received.decodeToString(throwOnInvalidSequence = true)
-                        decodePage(page, payload)
-                        writePublication(path, payload)
-                        totalBytes += received.size
-                        fetched++
-                        available++
-                    }
+                    if (alreadyStaged) continue
+                    if (fetched >= 4 || totalBytes + page.bytes > MAX_SNAPSHOT_BYTES) break
+                    val received = fetch("nice -n 19 /bin/cat \"\$HOME/.sietch/shared/$name\"", page.bytes)
+                    val payload = received.decodeToString(throwOnInvalidSequence = true)
+                    decodePage(page, payload)
+                    writePublication(path, payload)
+                    totalBytes += received.size
+                    fetched++
                 }
-                val fallback = stage.resolve("$root.seed-fallback")
-                val useSeed = Files.notExists(indexPath, NOFOLLOW_LINKS) &&
-                    (!Files.isRegularFile(fallback, NOFOLLOW_LINKS) || readBounded(fallback) != manifestDigest)
                 if (useSeed) {
                     val ready = prepareInitialCatalog(seed, stage, manifest, manifestDigest, receipt, ::checkPullTime)
                     if (!ready) throw CliktError("Initial catalog index is still being staged. Received $totalBytes bytes.",
@@ -742,7 +749,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
                 val preparedPages = prepareCatalogPages(preparedIndex, stage, manifest, manifestDigest, ::checkPullTime)
                 if (preparedPages < manifest.pages.size) {
                     throw CliktError(
-                        "Downloaded $available/${manifest.pages.size} pages, prepared $preparedPages, received $totalBytes bytes. Active revision preserved.",
+                        "Prepared $preparedPages/${manifest.pages.size} pages, received $totalBytes bytes. Active revision preserved.",
                         statusCode = CATALOG_DEFERRED_STATUS)
                 }
                 finishPreparation(totalBytes)
@@ -753,6 +760,26 @@ private class PullCatalog : CliktCommand(name = "pull") {
 
 private fun catalogPageStage(indexPath: Path): Path = indexPath.toAbsolutePath().let {
     it.resolveSibling(".${it.fileName}.catalog-pages")
+}
+
+private fun preparedPageOffset(path: Path, manifest: PagedCatalog, digest: String, seed: Boolean): Int {
+    if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) return 0
+    val table = if (seed) "initial_catalog_progress" else "prepared_catalog"
+    return DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath().toUri()}?mode=ro").use { db ->
+        val exists = db.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").use {
+            it.setString(1, table)
+            it.executeQuery().use { rows -> rows.next() }
+        }
+        if (!exists) return@use 0
+        db.createStatement().use { statement ->
+            statement.executeQuery("SELECT digest, pages FROM $table WHERE id=1").use row@{
+                if (!it.next()) return@row 0
+                val pages = it.getInt(2)
+                require(it.getString(1) == digest && pages in 0..manifest.pages.size) { "Invalid catalog download cursor" }
+                pages
+            }
+        }
+    }
 }
 
 internal fun hasPreparedCatalogActivation(indexPath: Path, root: String): Boolean {
