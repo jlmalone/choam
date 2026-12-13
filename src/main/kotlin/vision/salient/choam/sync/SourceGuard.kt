@@ -117,7 +117,7 @@ class SourceGuard private constructor(
          * Check lsof for writable opens on the given paths.
          * Hard-fails if any process has any of the files open for write.
          */
-        internal fun checkLsof(paths: List<String>, phase: String) {
+        internal fun checkLsof(paths: List<String>, phase: String, requireComplete: Boolean = false) {
             val existingPaths = paths.filter { File(it).exists() }
             if (existingPaths.isEmpty()) return
 
@@ -129,7 +129,18 @@ class SourceGuard private constructor(
                 val output = process.inputStream.bufferedReader().readText()
                 val exitCode = process.waitFor()
 
-                // lsof exit 0 = found open files, exit 1 = no open files
+                if (requireComplete) {
+                    val noOpen = existingPaths.map { "lsof: no file use located: $it" }.toSet()
+                    val lines = output.lineSequence().filter { it.isNotBlank() && it !in noOpen }.toList()
+                    val complete = when (exitCode) {
+                        0 -> lines.firstOrNull()?.startsWith("COMMAND") == true &&
+                            lines.none { it.trimStart().startsWith("lsof:") }
+                        1 -> lines.isEmpty()
+                        else -> false
+                    }
+                    if (!complete) throw SourceGuardException("$phase: lsof inspection was incomplete (exit $exitCode)")
+                }
+
                 if (exitCode == 0) {
                     val writableOpens = parseLsofForWriters(output)
                     if (writableOpens.isNotEmpty()) {
@@ -351,7 +362,7 @@ class SourceGuard private constructor(
             if (!reverifyDestination()) {
                 return VerifyResult(false, "Destination verification failed after staging. Source retained at $staged")
             }
-            checkLsof(listOf(staged.toString()), "Before deleting staged MOVE source")
+            checkLsof(listOf(staged.toString()), "Before deleting staged MOVE source", requireComplete = true)
             if (!sqliteSidecarsAbsent() || moveSourceParentKey(path) != parentKey ||
                 moveSourceParentKey(staged) != stageParentKey ||
                 !Files.notExists(path, NOFOLLOW_LINKS) || moveIdentity(staged) != actual.copy(sha256 = null)) {
@@ -407,7 +418,7 @@ class SourceGuard private constructor(
         // Re-check lsof for all three files
         val filesToCheck = sqliteTrio(sourcePath)
         try {
-            checkLsof(filesToCheck, "post-transfer")
+            checkLsof(filesToCheck, "post-transfer", requireComplete = true)
         } catch (e: SourceGuardException) {
             return VerifyResult(false, "Writer appeared during transfer: ${e.message}")
         }
