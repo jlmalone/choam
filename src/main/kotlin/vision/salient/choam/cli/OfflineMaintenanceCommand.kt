@@ -95,6 +95,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         val total = localCount + config.peers.size
         val start = reserveNextStart(cursorPath, total)
         var failures = 0
+        var deferredScans = 0
         var permissionRequired = false
         var remoteCompletionConfirmed = true
         for (offset in 0 until total) {
@@ -119,7 +120,9 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                     if (it != 0) remoteCompletionConfirmed = false
                 }
             }
-            if (status != 0) failures++
+            if (position < localCount && status == 75) {
+                deferredScans++
+            } else if (status != 0) failures++
             if (completionReceipt && !remoteCompletionConfirmed) {
                 val deferred = total - offset - 1
                 if (deferred > 0) echo("$deferred maintenance items deferred after an unsuccessful peer pull", err = true)
@@ -130,6 +133,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             permissionRequired -> CliktError("$failures maintenance stages did not complete. Restore the scheduled scanner's volume and state access.",
                 statusCode = 77)
             failures != 0 -> CliktError("$failures maintenance stages did not complete")
+            deferredScans != 0 -> CliktError("$deferredScans catalog scans saved progress for a later cycle", statusCode = 75)
             else -> null
         }
         return CycleResult(failure, remoteCompletionConfirmed)
@@ -173,7 +177,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             "publish ${position + 1}", choam + listOf("publish", enrollment, config.indexPath),
             config.publishSeconds, deadline
         )
-        return if (result == 77) 1 else result
+        return if (result == 77 || result == 75) 1 else result
     }
 
     private fun stage(label: String, command: List<String>, seconds: Long, deadline: Long): Int? {
