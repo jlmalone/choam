@@ -619,11 +619,14 @@ private class PullCatalog : CliktCommand(name = "pull") {
         try {
             val receiptTime = receipt?.takeIf { it.revision == manifest.revision && it.digest == digest }
                 ?.let(::peerReceiptTime)
-            activateSnapshot(indexPath, manifest.header(), digest,
+            val saveReceipt: (Connection) -> Unit = { db ->
+                if (receipt != null && receiptTime != null) recordCatalogFreshness(db, receipt, receiptTime, peer = true)
+            }
+            val delta = comparePreparedCatalog(indexPath, preparedIndex, manifest, digest, ::checkPullTime)
+            if (delta != null) activateDelta(indexPath, delta, deadline, saveReceipt)
+            else activateSnapshot(indexPath, manifest.header(), digest,
                 expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size, deadline = deadline,
-                beforeCommit = { db ->
-                    if (receipt != null && receiptTime != null) recordCatalogFreshness(db, receipt, receiptTime, peer = true)
-                })
+                beforeCommit = saveReceipt)
         } catch (failure: SQLException) {
             if (!failure.isIndexContention()) throw failure
             throw CliktError("Catalog index is busy. Verified pages retained.", statusCode = CATALOG_DEFERRED_STATUS)
@@ -1293,8 +1296,8 @@ private fun isShareablePath(path: String): Boolean = '\u0000' !in path &&
 
 private data class CatalogCursor(val revision: Long, val digest: String, val withdrawn: Boolean)
 
-private fun cursor(db: Connection, origin: String, root: String): CatalogCursor? =
-    db.prepareStatement("SELECT revision, digest, withdrawn FROM offline_roots WHERE origin=? AND root=?").use {
+private fun cursor(db: Connection, origin: String, root: String, attached: Boolean = false): CatalogCursor? =
+    db.prepareStatement("SELECT revision, digest, withdrawn FROM ${if (attached) "active." else ""}offline_roots WHERE origin=? AND root=?").use {
         it.setString(1, origin)
         it.setString(2, root)
         it.executeQuery().use { rows ->
@@ -1312,7 +1315,149 @@ private fun readCursor(path: Path, origin: String, root: String): CatalogCursor?
     }
 }
 
-private fun activateDelta(path: Path, delta: CatalogDelta): Int {
+private enum class ComparisonPhase { UPSERTS, REMOVALS, READY, FULL_MERGE }
+
+private data class CatalogComparison(val phase: ComparisonPhase, val after: String, val bytes: Long)
+
+private fun comparePreparedCatalog(
+    indexPath: Path, preparedIndex: Path, manifest: PagedCatalog, digest: String, checkTime: () -> Unit,
+): CatalogDelta? {
+    checkTime()
+    val base = readCursor(indexPath, manifest.origin, manifest.root) ?: return null
+    if (base.withdrawn || base.revision >= manifest.revision) return null
+    require(Files.isRegularFile(preparedIndex, NOFOLLOW_LINKS)) { "Prepared catalog is missing" }
+    return DriverManager.getConnection("jdbc:sqlite:${preparedIndex.toAbsolutePath()}").use { db ->
+        db.prepareStatement("ATTACH DATABASE ? AS active").use {
+            it.setString(1, "${indexPath.toAbsolutePath().toUri()}?mode=ro")
+            it.execute()
+        }
+        db.createStatement().use {
+            it.execute("PRAGMA busy_timeout=0")
+            it.execute("""
+                CREATE TABLE IF NOT EXISTS prepared_comparison (
+                    id INTEGER PRIMARY KEY, base_revision INTEGER, base_digest TEXT, target_digest TEXT,
+                    phase TEXT, after_path TEXT, change_bytes INTEGER
+                )
+            """.trimIndent())
+            it.execute("CREATE TABLE IF NOT EXISTS prepared_changes (path TEXT PRIMARY KEY, removed INTEGER NOT NULL)")
+        }
+        db.autoCommit = false
+        if (cursor(db, manifest.origin, manifest.root, attached = true) != base) throw catalogPullDeferred()
+        val hasCount = db.createStatement().use countStatement@{ statement ->
+            val exists = statement.executeQuery("""
+                SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_row_checkpoint'
+            """.trimIndent()).use { it.next() }
+            if (!exists) return@countStatement false
+            statement.executeQuery("""
+                SELECT p.digest, p.pages, c.rows
+                FROM prepared_catalog p JOIN prepared_row_checkpoint c ON c.id=p.id AND c.pages=p.pages
+                WHERE p.id=1
+            """.trimIndent()).use countRow@{
+                if (!it.next()) return@countRow false
+                require(it.getString(1) == digest &&
+                    it.getInt(2) == manifest.pages.size && it.getInt(3) == manifest.count) {
+                    "Prepared catalog does not match its manifest"
+                }
+                true
+            }
+        }
+        if (!hasCount) return@use null
+        val stored = db.prepareStatement("""
+            SELECT phase, after_path, change_bytes FROM prepared_comparison
+            WHERE id=1 AND base_revision=? AND base_digest=? AND target_digest=?
+        """.trimIndent()).use {
+            it.setLong(1, base.revision)
+            it.setString(2, base.digest)
+            it.setString(3, digest)
+            it.executeQuery().use { row ->
+                if (row.next()) CatalogComparison(ComparisonPhase.valueOf(row.getString(1)), row.getString(2), row.getLong(3)) else null
+            }
+        }
+        if (stored == null) db.createStatement().use { it.executeUpdate("DELETE FROM prepared_changes") }
+        var progress = stored ?: CatalogComparison(ComparisonPhase.UPSERTS, "", 0)
+        repeat(8) {
+            if (progress.phase == ComparisonPhase.UPSERTS || progress.phase == ComparisonPhase.REMOVALS) {
+                checkTime()
+                progress = compareCatalogBatch(db, manifest, progress)
+            }
+        }
+        db.prepareStatement("INSERT OR REPLACE INTO prepared_comparison VALUES (1,?,?,?,?,?,?)").use {
+            it.setLong(1, base.revision)
+            it.setString(2, base.digest)
+            it.setString(3, digest)
+            it.setString(4, progress.phase.name)
+            it.setString(5, progress.after)
+            it.setLong(6, progress.bytes)
+            it.executeUpdate()
+        }
+        db.commit()
+        if (progress.phase == ComparisonPhase.UPSERTS || progress.phase == ComparisonPhase.REMOVALS) throw CliktError(
+            "Catalog comparison is still in progress. Active revision preserved.", statusCode = CATALOG_DEFERRED_STATUS,
+        )
+        if (progress.phase == ComparisonPhase.FULL_MERGE) return@use null
+        val removed = mutableListOf<String>()
+        val changed = mutableListOf<SharedLocation>()
+        db.createStatement().use { statement ->
+            statement.executeQuery("""
+                SELECT c.path, c.removed, p.sha256, p.size, p.verified_at
+                FROM prepared_changes c LEFT JOIN incoming_locations p ON p.path=c.path ORDER BY c.path
+            """.trimIndent()).use { rows ->
+                while (rows.next()) {
+                    val path = rows.getString(1)
+                    if (rows.getInt(2) != 0) removed.add(path)
+                    else changed.add(SharedLocation(path, rows.getString(3), rows.getLong(4), rows.getString(5)))
+                }
+            }
+        }
+        checkTime()
+        CatalogDelta(manifest.origin, manifest.root, base.revision, base.digest, manifest.revision,
+            digest, manifest.observedAt, false, removed, changed)
+    }
+}
+
+private fun compareCatalogBatch(db: Connection, manifest: PagedCatalog, progress: CatalogComparison): CatalogComparison {
+    val removing = progress.phase == ComparisonPhase.REMOVALS
+    val query = if (removing) """
+        SELECT a.path, p.path IS NULL
+        FROM active.offline_locations a LEFT JOIN incoming_locations p ON p.path=a.path
+        WHERE a.origin=? AND a.root=? AND a.path>? ORDER BY a.path LIMIT 512
+    """ else """
+        SELECT p.path, a.path IS NULL OR a.sha256<>p.sha256 OR a.size<>p.size OR a.verified_at<>p.verified_at
+        FROM incoming_locations p LEFT JOIN active.offline_locations a
+          ON a.origin=? AND a.root=? AND a.path=p.path
+        WHERE p.path>? ORDER BY p.path LIMIT 512
+    """
+    var lastPath = progress.after
+    var bytes = progress.bytes
+    var rowsRead = 0
+    db.prepareStatement(query).use { queryStatement ->
+        queryStatement.setString(1, manifest.origin)
+        queryStatement.setString(2, manifest.root)
+        queryStatement.setString(3, lastPath)
+        queryStatement.executeQuery().use { rows ->
+            db.prepareStatement("INSERT INTO prepared_changes VALUES (?,?)").use { insert ->
+                while (rows.next()) {
+                    rowsRead++
+                    lastPath = rows.getString(1)
+                    if (rows.getInt(2) == 0) continue
+                    // Include fixed metadata and cap the number of changed rows as well as path bytes.
+                    bytes += 256 + lastPath.encodeToByteArray().size
+                    if (bytes > 1024 * 1024) return CatalogComparison(ComparisonPhase.FULL_MERGE, "", bytes)
+                    insert.setString(1, lastPath)
+                    insert.setInt(2, if (removing) 1 else 0)
+                    insert.executeUpdate()
+                }
+            }
+        }
+    }
+    val next = if (removing) ComparisonPhase.READY else ComparisonPhase.REMOVALS
+    return if (rowsRead < 512) CatalogComparison(next, "", bytes)
+    else CatalogComparison(progress.phase, lastPath, bytes)
+}
+
+private fun activateDelta(
+    path: Path, delta: CatalogDelta, deadline: Long? = null, beforeCommit: (Connection) -> Unit = {},
+): Int {
     validate(SharedCatalog(delta.origin, delta.root, delta.revision, delta.observedAt, delta.withdrawn, delta.changed))
     require(delta.baseRevision > 0 && delta.revision > delta.baseRevision &&
         delta.baseDigest.matches(sha256Pattern) && delta.snapshotDigest.matches(sha256Pattern))
@@ -1320,12 +1465,18 @@ private fun activateDelta(path: Path, delta: CatalogDelta): Int {
     require(removals.size == delta.removed.size && removals.all(::isShareablePath) &&
         delta.changed.none { it.path in removals })
 
+    fun expired() = deadline?.let { System.nanoTime() - it >= 0 } == true
+    if (expired()) throw catalogPullDeferred()
     return DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
+        val busyMillis = deadline?.let { TimeUnit.NANOSECONDS.toMillis(it - System.nanoTime()).coerceIn(0, 3000) } ?: 3000
         db.createStatement().use {
-            it.execute("PRAGMA busy_timeout=3000")
+            it.execute("PRAGMA busy_timeout=$busyMillis")
             it.execute("BEGIN IMMEDIATE")
         }
         try {
+            if (deadline != null) ProgressHandler.setHandler(db, 1_000, object : ProgressHandler() {
+                override fun progress(): Int = if (expired()) 1 else 0
+            })
             val current = cursor(db, delta.origin, delta.root) ?: error("Missing base revision")
             val duplicate = current.revision == delta.revision && current.digest == delta.snapshotDigest
             val changed = if (duplicate) 0 else {
@@ -1335,11 +1486,15 @@ private fun activateDelta(path: Path, delta: CatalogDelta): Int {
                 applyLocationChanges(db, delta)
             }
             ensurePathSearchIndex(db)
+            beforeCommit(db)
+            if (expired()) throw catalogPullDeferred()
             db.createStatement().use { it.execute("COMMIT") }
             changed
         } catch (failure: Exception) {
+            if (deadline != null) ProgressHandler.clearHandler(db)
             runCatching { db.createStatement().use { it.execute("ROLLBACK") } }
                 .exceptionOrNull()?.let(failure::addSuppressed)
+            if (failure is SQLException && failure.errorCode == 9 && expired()) throw catalogPullDeferred()
             throw failure
         }
     }
