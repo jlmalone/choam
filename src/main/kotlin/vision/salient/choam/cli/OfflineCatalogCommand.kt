@@ -35,6 +35,7 @@ private const val PAGED_CATALOG_FORMAT = 3
 private const val MAX_CATALOG_PAGE_BYTES = 1024 * 1024
 private const val MAX_CATALOG_PAGES = 4096
 private const val MAX_PAGES_PREPARED_PER_PULL = 8
+private const val MAX_ROOT_INDEX_BATCHES_PER_CYCLE = 8
 private const val MAX_PAGED_CATALOG_BYTES = 512L * 1024 * 1024
 internal const val CATALOG_DEFERRED_STATUS = 75
 private val enrollmentJson = Json { ignoreUnknownKeys = true }
@@ -1449,7 +1450,7 @@ private fun activateNewCatalogRoot(
     deadline: Long?, checkTime: () -> Unit, beforeCommit: (Connection) -> Unit,
 ): Boolean {
     checkTime()
-    val finished = DriverManager.getConnection("jdbc:sqlite:${indexPath.toAbsolutePath().toUri()}?mode=rw").use { db ->
+    DriverManager.getConnection("jdbc:sqlite:${indexPath.toAbsolutePath().toUri()}?mode=rw").use { db ->
         // Older indexes take the existing bulk path to establish the FTS schema.
         val indexed = db.createStatement().use {
             it.executeQuery("SELECT 1 FROM sqlite_master WHERE name='offline_path_insert' AND type='trigger'").use { rows -> rows.next() }
@@ -1459,38 +1460,39 @@ private fun activateNewCatalogRoot(
             it.setString(1, "${preparedIndex.toAbsolutePath().toUri()}?mode=ro")
             it.execute()
         }
-        db.createStatement().use {
-            it.execute("PRAGMA busy_timeout=0")
-            it.execute("BEGIN IMMEDIATE")
-        }
-        try {
-            if (deadline != null) ProgressHandler.setHandler(db, 1_000, object : ProgressHandler() {
-                override fun progress(): Int = if (System.nanoTime() - deadline >= 0) 1 else 0
-            })
-            if (cursor(db, manifest.origin, manifest.root) != null) {
-                db.createStatement().use { it.execute("ROLLBACK") }
-                return false
-            }
-            if (!hasCompletePreparedRows(db, manifest, digest, attached = true)) {
-                db.createStatement().use { it.execute("ROLLBACK") }
-                return false
-            }
-            val done = stageNewCatalogRoot(db, manifest, digest, beforeCommit)
+        db.createStatement().use { it.execute("PRAGMA busy_timeout=0") }
+        repeat(MAX_ROOT_INDEX_BATCHES_PER_CYCLE) {
             checkTime()
-            db.createStatement().use { it.execute("COMMIT") }
-            done
-        } catch (failure: Exception) {
-            if (deadline != null) ProgressHandler.clearHandler(db)
-            runCatching { db.createStatement().use { it.execute("ROLLBACK") } }
-                .exceptionOrNull()?.let(failure::addSuppressed)
-            if (failure is SQLException && failure.errorCode == 9) checkTime()
-            throw failure
+            db.createStatement().use { it.execute("BEGIN IMMEDIATE") }
+            try {
+                if (deadline != null) ProgressHandler.setHandler(db, 1_000, object : ProgressHandler() {
+                    override fun progress(): Int = if (System.nanoTime() - deadline >= 0) 1 else 0
+                })
+                if (cursor(db, manifest.origin, manifest.root) != null ||
+                    !hasCompletePreparedRows(db, manifest, digest, attached = true)
+                ) {
+                    if (deadline != null) ProgressHandler.clearHandler(db)
+                    db.createStatement().use { it.execute("ROLLBACK") }
+                    return false
+                }
+                val done = stageNewCatalogRoot(db, manifest, digest, beforeCommit)
+                checkTime()
+                db.createStatement().use { it.execute("COMMIT") }
+                if (done) return true
+            } catch (failure: Exception) {
+                if (deadline != null) ProgressHandler.clearHandler(db)
+                runCatching { db.createStatement().use { it.execute("ROLLBACK") } }
+                    .exceptionOrNull()?.let(failure::addSuppressed)
+                if (failure is SQLException && failure.errorCode == 9) checkTime()
+                throw failure
+            } finally {
+                if (deadline != null) ProgressHandler.clearHandler(db)
+            }
         }
     }
-    if (!finished) throw CliktError(
+    throw CliktError(
         "New catalog root is still being indexed. It remains unpublished.", statusCode = CATALOG_DEFERRED_STATUS,
     )
-    return true
 }
 
 private fun stageNewCatalogRoot(
