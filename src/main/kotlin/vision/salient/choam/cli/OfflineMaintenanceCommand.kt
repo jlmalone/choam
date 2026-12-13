@@ -157,12 +157,13 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                         ),
                         config.publishSeconds, deadline,
                     )
-                    if (published != null && published != CATALOG_DEFERRED_STATUS) {
+                    if (published == 77) permissionRequired = true
+                    if (published != null && published != CATALOG_DEFERRED_STATUS && published != 77) {
                         val updated = pendingPublications - enrollment
                         writeMaintenanceState(publicationPath, Json.encodeToString(updated))
                         pendingPublications = updated
                     }
-                    if (published == 77) 1 else published
+                    published
                 }
             } else {
                 val peerPosition = position - localCount
@@ -193,7 +194,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             }
         }
         val failure = when {
-            permissionRequired -> CliktError("$failures maintenance stages did not complete. Restore the scheduled scanner's volume and state access.",
+            permissionRequired -> CliktError("$failures maintenance stages did not complete. Restore the scheduled worker's volume, state and index access.",
                 statusCode = 77)
             failures != 0 -> CliktError("$failures maintenance stages did not complete")
             deferredItems != 0 -> CliktError(

@@ -16,6 +16,7 @@ import vision.salient.sietch.core.ObservationSourceKind
 import vision.salient.sietch.core.PublishedObservationValidation
 import vision.salient.sietch.core.readPublishedObservationValidation
 import java.nio.file.Files
+import java.nio.file.AccessDeniedException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.FileSystemException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -129,14 +130,14 @@ private class PublishCatalog : CliktCommand(name = "publish") {
             require(it in 1..300)
             System.nanoTime() + TimeUnit.SECONDS.toNanos(it)
         }
-        val enrollmentPath = Path.of(enrollment).toAbsolutePath()
-        val scope = enrollmentJson.decodeFromString<SharedEnrollment>(readBounded(enrollmentPath))
-        require(scope.format == 1)
-        checkUuid(scope.originId)
-        checkUuid(scope.rootId)
-        val observationPath = enrollmentPath.parent.resolve(scope.rootId).resolve("observation.json")
-        val observationIdentity = catalogObservationIdentity(observationPath)
         try {
+            val enrollmentPath = Path.of(enrollment).toAbsolutePath()
+            val scope = enrollmentJson.decodeFromString<SharedEnrollment>(readBounded(enrollmentPath))
+            require(scope.format == 1)
+            checkUuid(scope.originId)
+            checkUuid(scope.rootId)
+            val observationPath = enrollmentPath.parent.resolve(scope.rootId).resolve("observation.json")
+            val observationIdentity = catalogObservationIdentity(observationPath)
             openCatalogObservation(observationPath).use { local ->
                 val summary = ObservationSummary(local.originId, local.rootId, local.revision, local.observedAt, local.count)
                 publish(local, scope, observationPath, observationIdentity,
@@ -146,6 +147,11 @@ private class PublishCatalog : CliktCommand(name = "publish") {
             // Match the primary SQLite result code, including extended busy/locked results.
             if (!failure.isIndexContention()) throw failure
             throw CliktError("Catalog index is busy. Publication deferred.", statusCode = CATALOG_DEFERRED_STATUS)
+        } catch (failure: FileSystemException) {
+            if (failure !is AccessDeniedException &&
+                failure.reason !in setOf("Permission denied", "Operation not permitted")
+            ) throw failure
+            throw CliktError("Catalog publication requires access to its enrollment, observation and index.", statusCode = 77)
         }
     }
 
