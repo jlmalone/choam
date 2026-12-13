@@ -315,7 +315,10 @@ class SourceGuard private constructor(
     }
 
     /** Remove the guarded file only after the caller verifies the destination fingerprint. */
-    internal fun removeVerifiedMoveSource(staged: Path, parentKey: String): VerifyResult {
+    internal fun removeVerifiedMoveSource(
+        staged: Path, parentKey: String, reverifyDestination: (() -> Boolean)? = null,
+    ): VerifyResult {
+        if (reverifyDestination == null) return VerifyResult(false, "Cleanup requires destination verification after staging")
         if (mode != TransferMode.MOVE || fingerprint.sha256 == null || fingerprint.fileKey == null) {
             return VerifyResult(false, "Source lacks a guarded regular-file digest")
         }
@@ -344,6 +347,9 @@ class SourceGuard private constructor(
             // Rename can change ctime. The staged object must retain the original inode and bytes.
             if (actual.copy(changeTime = fingerprint.changeTime) != fingerprint) {
                 return VerifyResult(false, "Staged file differs from the verified source. Retained at $staged")
+            }
+            if (!reverifyDestination()) {
+                return VerifyResult(false, "Destination verification failed after staging. Source retained at $staged")
             }
             checkLsof(listOf(staged.toString()), "Before deleting staged MOVE source")
             if (!sqliteSidecarsAbsent() || moveSourceParentKey(path) != parentKey ||

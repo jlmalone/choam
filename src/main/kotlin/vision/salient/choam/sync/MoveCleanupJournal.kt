@@ -388,7 +388,7 @@ internal class MoveCleanupJournal(
             checked
         }
         val attempt = UUID.randomUUID().toString()
-        val removal = remove(guard, destinationMachine, destination, queueEntryId, sourceMachine, attempt, unixFsCid)
+        val removal = remove(guard, destinationMachine, destination, queueEntryId, sourceMachine, attempt, unixFsCid, reverifyDestination)
         val registryResult = if (removal.passed && sourceMachine != null) {
             val result = MoveRegistryReconciler.reconcile(
                 registry, sourceMachine, guard.sourcePath, destinationMachine, destination, guard.fingerprint, unixFsCid
@@ -398,15 +398,17 @@ internal class MoveCleanupJournal(
         return CleanupResult(removal, registryResult)
     }
 
-    /** The caller must supply a freshly verified destination for this guarded fingerprint. */
+    /** Verify the destination again after staging, before removing the guarded file. */
     fun remove(
         guard: SourceGuard,
         destinationMachine: String,
         destinationPath: String,
         queueEntryId: String? = null,
-        registrySourceMachine: String? = null
+        registrySourceMachine: String? = null,
+        reverifyDestination: (() -> Boolean)? = null,
     ): VerifyResult = remove(
-        guard, destinationMachine, destinationPath, queueEntryId, registrySourceMachine, UUID.randomUUID().toString(), null
+        guard, destinationMachine, destinationPath, queueEntryId, registrySourceMachine, UUID.randomUUID().toString(), null,
+        reverifyDestination,
     )
 
     private fun remove(
@@ -417,7 +419,9 @@ internal class MoveCleanupJournal(
         registrySourceMachine: String?,
         attempt: String,
         unixFsCid: String?,
+        reverifyDestination: (() -> Boolean)?,
     ): VerifyResult {
+        if (reverifyDestination == null) return VerifyResult(false, "Cleanup requires destination verification after staging")
         val fingerprint = guard.fingerprint
         val digest = fingerprint.sha256 ?: return VerifyResult(false, "Missing cleanup source digest")
         val fileKey = fingerprint.fileKey ?: return VerifyResult(false, "Missing cleanup source identity")
@@ -462,7 +466,7 @@ internal class MoveCleanupJournal(
         }
 
         val staged = moveCleanupStage(source, attempt)
-        val removal = guard.removeVerifiedMoveSource(staged, sourceParentKey)
+        val removal = guard.removeVerifiedMoveSource(staged, sourceParentKey, reverifyDestination)
         try {
             connection().use { connection ->
                 connection.prepareStatement(
