@@ -412,9 +412,19 @@ class SourceGuard private constructor(
         } catch (e: Exception) {
             VerifyResult(false, "Source cleanup stopped; inspect the original and $staged (${e.message})")
         } finally {
-            if (stageParentKey != null && moveSourceParentKey(staged) == stageParentKey &&
-                Files.notExists(staged, NOFOLLOW_LINKS)) {
-                runCatching { Files.delete(staged.parent) }
+            val recordedStageKey = stageParentKey
+            if (recordedStageKey != null) runCatching {
+                Files.newDirectoryStream(path.parent).use { stream ->
+                    val parent = stream as? SecureDirectoryStream<Path> ?: return@use
+                    if (parent.directoryKey() != parentKey || moveSourceParentKey(path) != parentKey) return@use
+
+                    val stageName = staged.parent.fileName
+                    val entry = parent.entryAttributes(stageName)
+                    if (entry.isDirectory && entry.fileKey()?.toString() == recordedStageKey) {
+                        // Directory-relative removal rejects a stage that still contains any entry.
+                        parent.deleteDirectory(stageName)
+                    }
+                }
             }
         }
     }
