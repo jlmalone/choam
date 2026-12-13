@@ -102,21 +102,13 @@ private class PublishCatalog : CliktCommand(name = "publish") {
         ).use { channel ->
             channel.lock().use {
                 val publishedEnvelope = if (Files.exists(path)) decodeEnvelope(readBounded(path)) else null
-                val published = publishedEnvelope?.let { envelope ->
-                    val catalog = if (envelope.format == PAGED_CATALOG_FORMAT) {
-                        val manifest = decodePagedCatalog(envelope)
-                        require(manifest.origin == scope.originId && manifest.root == scope.rootId)
-                        assemblePagedCatalog(manifest) { page ->
-                            readBounded(directory.resolve(pageName(manifest.root, page.digest)))
-                        }
-                    } else decodeSnapshotEnvelope(envelope)
-                    catalog to envelope.digest
-                }
-                val previous = published?.first
-                require(previous == null || previous.origin == local.originId)
+                val previousPages = publishedEnvelope?.takeIf { it.format == PAGED_CATALOG_FORMAT }
+                    ?.let(::decodePagedCatalog)
+                val previous = previousPages?.header() ?: publishedEnvelope?.let(::decodeSnapshotEnvelope)
+                require(previous == null || previous.origin == local.originId && previous.root == local.rootId)
                 if (previous?.withdrawn == true) {
                     require(withdraw) { "Withdrawn roots must be enrolled under a new root ID" }
-                    val digest = requireNotNull(published).second
+                    val digest = requireNotNull(publishedEnvelope).digest
                     activateSnapshot(Path.of(index), previous, digest)
                     writePublication(directory.resolve("${previous.root}.head"), "${previous.revision} $digest")
                     return
@@ -131,11 +123,17 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     }.sortedBy { it.path },
                 )
                 validate(snapshot)
-                val payload = Json.encodeToString(SharedCatalog.serializer(), snapshot)
                 if (previous != null && previous.revision >= revision) {
-                    require(previous == snapshot) { "Publication would overwrite a current revision" }
-                    val existingDigest = requireNotNull(published).second
-                    activateSnapshot(Path.of(index), previous, existingDigest)
+                    val matches = if (previousPages == null) previous == snapshot else {
+                        previous == snapshot.copy(locations = emptyList()) &&
+                            previousPages.count == snapshot.locations.size &&
+                            pagedLocations(previousPages, directory).withIndex().all { (offset, location) ->
+                                snapshot.locations[offset] == location
+                            }
+                    }
+                    require(matches) { "Publication would overwrite a current revision" }
+                    val existingDigest = requireNotNull(publishedEnvelope).digest
+                    activateSnapshot(Path.of(index), snapshot, existingDigest)
                     val head = directory.resolve("${snapshot.root}.head")
                     val expected = "$revision $existingDigest"
                     if (Files.notExists(head) || Files.size(head) != expected.length.toLong() ||
@@ -146,8 +144,13 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     echo("Catalog unchanged at revision $revision")
                     return
                 }
-                val envelope = encodeEnvelope(1, payload)
-                if (envelope.toByteArray().size > MAX_SNAPSHOT_BYTES) {
+                // Each row contains at least its 64-byte digest. Skip creating a legacy
+                // string when even that lower bound exceeds the exchange limit.
+                val payload = if (snapshot.locations.size <= MAX_SNAPSHOT_BYTES / 64) {
+                    Json.encodeToString(SharedCatalog.serializer(), snapshot)
+                } else null
+                val envelope = payload?.let { encodeEnvelope(1, it) }
+                if (payload == null || envelope == null || envelope.toByteArray().size > MAX_SNAPSHOT_BYTES) {
                     val paged = publishPages(directory, snapshot)
                     writePublication(path, paged)
                     val pagedDigest = decodeEnvelope(paged).digest
@@ -310,11 +313,8 @@ private class PullCatalog : CliktCommand(name = "pull") {
                     echo("Staged $available/${manifest.pages.size} catalog pages, received $totalBytes bytes; active revision preserved")
                     return
                 }
-                val snapshot = assemblePagedCatalog(manifest) { page ->
-                    readBounded(stage.resolve(pageName(root, page.digest)))
-                }
-                activateSnapshot(indexPath, snapshot, manifestDigest)
-                echo("Local index at revision ${snapshot.revision}, received $totalBytes bytes (paged snapshot)")
+                activateSnapshot(indexPath, manifest.header(), manifestDigest, pagedLocations(manifest, stage), manifest.count)
+                echo("Local index at revision ${manifest.revision}, received $totalBytes bytes (paged snapshot)")
             }
         }
     }
@@ -389,21 +389,37 @@ private fun decodePage(page: CatalogPageRef, payload: String): List<SharedLocati
     return Json.decodeFromString(pageSerializer, payload).also { require(it.size == page.entries) }
 }
 
-private fun assemblePagedCatalog(manifest: PagedCatalog, readPage: (CatalogPageRef) -> String): SharedCatalog {
-    val entries = ArrayList<SharedLocation>(manifest.count)
-    manifest.pages.forEach { entries.addAll(decodePage(it, readPage(it))) }
-    return SharedCatalog(manifest.origin, manifest.root, manifest.revision, manifest.observedAt, false, entries)
-        .also(::validate)
+private fun PagedCatalog.header(): SharedCatalog =
+    SharedCatalog(origin, root, revision, observedAt, false, emptyList())
+
+private fun pagedLocations(manifest: PagedCatalog, directory: Path): Sequence<SharedLocation> = sequence {
+    var previousPath: String? = null
+    for (page in manifest.pages) {
+        val entries = decodePage(page, readBounded(directory.resolve(pageName(manifest.root, page.digest))))
+        for (entry in entries) {
+            validateLocation(entry)
+            require(previousPath?.let { it < entry.path } != false) { "Catalog pages repeat or reorder paths" }
+            previousPath = entry.path
+            yield(entry)
+        }
+    }
 }
 
 private fun publishPages(directory: Path, snapshot: SharedCatalog): String {
-    val locations = snapshot.locations.sortedBy { it.path }
-    val pages = mutableListOf<Pair<CatalogPageRef, String>>()
+    val pages = mutableListOf<CatalogPageRef>()
+    var bytes = 0L
     fun addPage(entries: List<SharedLocation>) {
         val payload = Json.encodeToString(pageSerializer, entries)
         val size = payload.toByteArray().size
         if (size <= MAX_CATALOG_PAGE_BYTES) {
-            pages.add(CatalogPageRef(digest(payload), size, entries.size) to payload)
+            bytes += size
+            require(pages.size < MAX_CATALOG_PAGES && bytes <= MAX_PAGED_CATALOG_BYTES)
+            val page = CatalogPageRef(digest(payload), size, entries.size)
+            val path = directory.resolve(pageName(snapshot.root, page.digest))
+            if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
+                Files.size(path) != page.bytes.toLong() || readBounded(path) != payload
+            ) writePublication(path, payload)
+            pages.add(page)
         } else {
             require(entries.size > 1) { "One catalog entry exceeds page capacity" }
             val midpoint = entries.size / 2
@@ -411,18 +427,12 @@ private fun publishPages(directory: Path, snapshot: SharedCatalog): String {
             addPage(entries.subList(midpoint, entries.size))
         }
     }
-    locations.chunked(512).forEach(::addPage)
+    snapshot.locations.asSequence().chunked(512).forEach(::addPage)
     val manifest = PagedCatalog(
         snapshot.origin, snapshot.root, snapshot.revision, snapshot.observedAt,
-        locations.size, pages.map { it.first },
+        snapshot.locations.size, pages,
     )
     validatePagedCatalog(manifest)
-    for ((page, payload) in pages) {
-        val path = directory.resolve(pageName(snapshot.root, page.digest))
-        if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
-            Files.size(path) != page.bytes.toLong() || readBounded(path) != payload
-        ) writePublication(path, payload)
-    }
     return encodeEnvelope(PAGED_CATALOG_FORMAT, Json.encodeToString(PagedCatalog.serializer(), manifest))
 }
 
@@ -465,10 +475,15 @@ private fun validate(catalog: SharedCatalog) {
     Instant.parse(catalog.observedAt)
     val paths = mutableSetOf<String>()
     for (file in catalog.locations) {
-        require(isShareablePath(file.path) && paths.add(file.path))
-        require(file.size >= 0 && file.sha256.matches(sha256Pattern))
-        Instant.parse(file.verifiedAt)
+        require(paths.add(file.path))
+        validateLocation(file)
     }
+}
+
+private fun validateLocation(file: SharedLocation) {
+    require(isShareablePath(file.path))
+    require(file.size >= 0 && file.sha256.matches(sha256Pattern))
+    Instant.parse(file.verifiedAt)
 }
 
 private fun isShareablePath(path: String): Boolean = '\u0000' !in path &&
@@ -576,7 +591,13 @@ private fun applyLocationChanges(db: Connection, delta: CatalogDelta): Int {
     return changed
 }
 
-private fun activateSnapshot(path: Path, snapshot: SharedCatalog, digest: String) {
+private fun activateSnapshot(
+    path: Path,
+    snapshot: SharedCatalog,
+    digest: String,
+    locations: Sequence<SharedLocation> = snapshot.locations.asSequence(),
+    expectedCount: Int = snapshot.locations.size,
+) {
     DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
         db.createStatement().use {
             it.execute("PRAGMA busy_timeout=3000")
@@ -621,7 +642,8 @@ private fun activateSnapshot(path: Path, snapshot: SharedCatalog, digest: String
                 it.executeUpdate()
             }
             db.prepareStatement("INSERT INTO offline_locations VALUES (?,?,?,?,?,?)").use {
-                for (file in snapshot.locations) {
+                var inserted = 0
+                for (file in locations) {
                     it.setString(1, snapshot.origin)
                     it.setString(2, snapshot.root)
                     it.setString(3, file.path)
@@ -629,8 +651,14 @@ private fun activateSnapshot(path: Path, snapshot: SharedCatalog, digest: String
                     it.setLong(5, file.size)
                     it.setString(6, file.verifiedAt)
                     it.addBatch()
+                    inserted++
+                    if (inserted % 512 == 0) {
+                        it.executeBatch()
+                        it.clearBatch()
+                    }
                 }
-                it.executeBatch()
+                require(inserted == expectedCount) { "Catalog location count did not match manifest" }
+                if (inserted % 512 != 0) it.executeBatch()
             }
             db.prepareStatement("INSERT OR REPLACE INTO offline_roots VALUES (?,?,?,?,?,?,?)").use {
                 it.setString(1, snapshot.origin)
