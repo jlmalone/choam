@@ -400,7 +400,7 @@ class SendCommand : CliktCommand(
                                 srcFile, destPath, remoteMachine, route, guard.fingerprint
                             )
                             if (verified) {
-                                val cleanupCheck = guard.removeVerifiedMoveSource()
+                                val cleanupCheck = MoveCleanupJournal().remove(guard, remoteMachine.name, destPath)
                                 if (!cleanupCheck.passed) {
                                     echo("  ${cleanupCheck.detail}")
                                     errors++

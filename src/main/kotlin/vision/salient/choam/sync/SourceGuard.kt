@@ -291,7 +291,7 @@ class SourceGuard private constructor(
     }
 
     /** Remove the guarded file only after the caller verifies the destination fingerprint. */
-    fun removeVerifiedMoveSource(): VerifyResult {
+    internal fun removeVerifiedMoveSource(): VerifyResult {
         if (mode != TransferMode.MOVE || fingerprint.sha256 == null || fingerprint.fileKey == null) {
             return VerifyResult(false, "Source lacks a guarded regular-file digest")
         }

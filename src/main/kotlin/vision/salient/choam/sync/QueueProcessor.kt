@@ -248,7 +248,11 @@ class QueueProcessor(
             // immediately and the drain spins on it, never reaching the others — the queue
             // looks frozen. Backoff makes the drain skip past to other transfers and lets a
             // permanently-missing source exhaust its retries and drop out of contention.
-            failWithBackoff(entry, "Source not found")
+            val cleanupDetail = if (entry.mode == TransferMode.MOVE) {
+                MoveCleanupJournal(queue.receiptDatabasePath).missingSourceDetail(entry.id)
+            } else null
+            if (cleanupDetail != null) echo("  ${entry.id}: $cleanupDetail")
+            failWithBackoff(entry, cleanupDetail ?: "Source not found")
             return SingleResult.FAILED
         }
 
@@ -412,7 +416,9 @@ class QueueProcessor(
                             failWithBackoff(entry, reason)
                             return SingleResult.FAILED
                         }
-                        val cleanupCheck = guard.removeVerifiedMoveSource()
+                        val cleanupCheck = MoveCleanupJournal(queue.receiptDatabasePath).remove(
+                            guard, remoteMachine.name, entry.destinationPath, entry.id
+                        )
                         if (!cleanupCheck.passed) {
                             echo("  ${entry.id}: ${cleanupCheck.detail}")
                             failWithBackoff(entry, "[SG_VERIFY] ${cleanupCheck.detail}")
@@ -603,7 +609,9 @@ class QueueProcessor(
                         srcFile, entry.destinationPath, remoteMachine, route, guard.fingerprint
                     )
                     if (verified) {
-                        val cleanupCheck = guard.removeVerifiedMoveSource()
+                        val cleanupCheck = MoveCleanupJournal(queue.receiptDatabasePath).remove(
+                            guard, remoteMachine.name, entry.destinationPath, entry.id
+                        )
                         if (!cleanupCheck.passed) {
                             echo("  ${entry.id}: ${cleanupCheck.detail}")
                             failWithBackoff(entry, "[SG_VERIFY] ${cleanupCheck.detail}", bytes)
