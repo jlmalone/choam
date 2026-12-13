@@ -204,17 +204,24 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                             }
                         }.getOrNull()
                     }
-                    val alreadyActivated = saved != null && saved.observationIdentity == observationIdentity &&
-                        saved.sharedDigest == existingDigest && catalogObservationIdentity(observationPath) == observationIdentity &&
-                        readCursor(Path.of(index), header.origin, header.root) == CatalogCursor(revision, existingDigest, false)
-                    if (!alreadyActivated) {
+                    val publicationMatches = saved != null && saved.observationIdentity == observationIdentity &&
+                        saved.sharedDigest == existingDigest && catalogObservationIdentity(observationPath) == observationIdentity
+                    val localIndex = Path.of(index)
+                    val active = readCursor(localIndex, header.origin, header.root)
+                    if (!publicationMatches) {
                         val publishedLocations = previousPages?.let { pagedLocations(it, directory) }
                             ?: previous.locations.asSequence()
                         require(publishedLocations.zip(locations).all { (published, observed) -> published == observed }) {
                             "Publication would overwrite a current revision"
                         }
-                        activateSnapshot(Path.of(index), header, existingDigest, locations, count)
                         rememberPublication(existingDigest)
+                    }
+                    if (active != CatalogCursor(revision, existingDigest, false)) {
+                        val replay = if (previousPages != null && active != null) {
+                            readPublishedPagedDelta(directory, header, existingDigest, active)
+                        } else null
+                        if (replay != null) activateDelta(localIndex, replay)
+                        else activateSnapshot(localIndex, header, existingDigest, locations, count)
                     }
                     publishFreshness(existingDigest)
                     val head = directory.resolve("${header.root}.head")
@@ -251,6 +258,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     }
                     writePublication(path, paged)
                     val pagedDigest = published.digest
+                    rememberPublication(pagedDigest)
                     writePublication(directory.resolve("${header.root}.head"), "$revision $pagedDigest")
                     pruneDeltas(directory, header.root, revision)
                     prunePublishedPages(directory, header.root, publishedEnvelope, published)
@@ -262,7 +270,6 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     } else {
                         activateSnapshot(localIndex, header, pagedDigest, locations, count)
                     }
-                    rememberPublication(pagedDigest)
                     publishFreshness(pagedDigest)
                     echo("Published paged catalog revision $revision")
                     return
@@ -276,6 +283,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     }
                 }
                 writePublication(path, envelope)
+                rememberPublication(digest(payload))
                 writePublication(directory.resolve("${snapshot.root}.head"), "$revision ${digest(payload)}")
                 pruneDeltas(directory, snapshot.root, revision)
                 prunePublishedPages(directory, snapshot.root, publishedEnvelope, null)
@@ -286,7 +294,6 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 } else {
                     activateSnapshot(localIndex, snapshot, digest(payload))
                 }
-                rememberPublication(digest(payload))
                 publishFreshness(digest(payload))
                 echo("Published revision $revision")
             }
@@ -929,6 +936,23 @@ private fun pruneDeltas(directory: Path, root: String, revision: Long) {
 
 private fun pagedDeltaName(root: String, baseRevision: Long, baseDigest: String): String =
     "$root.$baseRevision.$baseDigest.delta"
+
+private fun readPublishedPagedDelta(
+    directory: Path, target: SharedCatalog, digest: String, base: CatalogCursor,
+): CatalogDelta? {
+    if (base.withdrawn || !base.digest.matches(sha256Pattern) || target.revision - base.revision != 1L) return null
+    val path = directory.resolve(pagedDeltaName(target.root, base.revision, base.digest))
+    if (!Files.isRegularFile(path, NOFOLLOW_LINKS) || Files.size(path) > 1024 * 1024) return null
+    return runCatching {
+        val envelope = decodeEnvelope(readBounded(path))
+        require(envelope.format == 2)
+        Json.decodeFromString<CatalogDelta>(envelope.payload).takeIf {
+            it.origin == target.origin && it.root == target.root && it.baseRevision == base.revision &&
+                it.baseDigest == base.digest && it.revision == target.revision && it.snapshotDigest == digest &&
+                it.observedAt == target.observedAt && it.withdrawn == target.withdrawn
+        }
+    }.getOrNull()
+}
 
 private fun createDelta(previous: SharedCatalog, next: SharedCatalog, snapshotDigest: String): CatalogDelta {
     val before = previous.locations.associateBy(SharedLocation::path)
