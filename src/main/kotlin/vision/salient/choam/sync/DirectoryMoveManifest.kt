@@ -38,6 +38,9 @@ internal class DirectoryMoveManifest private constructor(
 
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                     if (isExcludedFromTree(file.fileName.toString())) return FileVisitResult.CONTINUE
+                    val relative = source.relativize(file)
+                    val name = relative.toString()
+                    if (Path.of(name) != relative) throw IOException("MOVE path cannot be represented in the manifest")
                     val identity = attrs.fileKey()
                     if (!attrs.isRegularFile || identity == null || Files.getFileStore(file) != filesystem) {
                         throw IOException("MOVE source contains a non-regular or unidentified file")
@@ -49,7 +52,7 @@ internal class DirectoryMoveManifest private constructor(
                     ) {
                         throw IOException("MOVE source changed during manifest capture")
                     }
-                    captured[source.relativize(file).toString()] = SourceFingerprint(
+                    captured[name] = SourceFingerprint(
                         attrs.lastModifiedTime().toInstant(), attrs.size(), digest, identity
                     )
                     return FileVisitResult.CONTINUE

@@ -13,6 +13,8 @@ import vision.salient.choam.niceRemote
 import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -96,6 +98,7 @@ class RsyncTransferEngine {
         useChecksum: Boolean = false,
         timeoutSeconds: Int? = null,
         appendSourceSlash: Boolean? = null,
+        manifestPaths: Set<String>? = null,
         progressCallback: (TransferProgress) -> Unit = {}
     ): TransferResult {
         // The remote end must also run a real rsync for --partial-dir salvage/reuse to work.
@@ -120,15 +123,36 @@ class RsyncTransferEngine {
             useChecksum = useChecksum,
             timeoutSeconds = timeoutSeconds,
             appendSourceSlash = appendSourceSlash,
-            remoteRsyncPath = remoteRsyncPath
+            remoteRsyncPath = remoteRsyncPath,
+            readManifestFromStdin = manifestPaths != null
         )
 
         val wrappedCommand = lowPriority(command)
         logger.info { "Executing: ${wrappedCommand.joinToString(" ")}" }
 
+        var manifestInput: Path? = null
         return try {
-            val process = ProcessBuilder(wrappedCommand)
-                .start() // Don't merge stderr — capture it separately
+            val builder = ProcessBuilder(wrappedCommand)
+            if (manifestPaths != null) {
+                if (sourceMachine != null || manifestPaths.isEmpty()) {
+                    return TransferResult.Failure("A scoped rsync transfer requires a nonempty local source manifest")
+                }
+                val input = Files.createTempFile("choam-rsync-manifest-", ".list")
+                manifestInput = input
+                Files.newBufferedWriter(input, Charsets.UTF_8).use { writer ->
+                    for (relative in manifestPaths.sorted()) {
+                        val path = Path.of(relative)
+                        if (relative.isEmpty() || path.isAbsolute || path.normalize() != path ||
+                            path.startsWith("..") || path.toString() != relative || relative == "."
+                        ) return TransferResult.Failure("Invalid rsync source manifest entry")
+                        writer.write("./")
+                        writer.write(relative)
+                        writer.write(0)
+                    }
+                }
+                builder.redirectInput(input.toFile())
+            }
+            val process = builder.start() // Don't merge stderr — capture it separately
 
             // Capture stderr in a background thread
             val stderrBuilder = StringBuilder()
@@ -164,6 +188,12 @@ class RsyncTransferEngine {
         } catch (e: IOException) {
             logger.error(e) { "Failed to execute rsync" }
             TransferResult.Failure("Failed to execute rsync: ${e.message}", e)
+        } finally {
+            manifestInput?.let { input ->
+                runCatching { Files.deleteIfExists(input) }.onFailure {
+                    logger.warn { "Could not remove private rsync manifest input" }
+                }
+            }
         }
     }
 
@@ -184,13 +214,22 @@ class RsyncTransferEngine {
         timeoutSeconds: Int? = null,
         appendSourceSlash: Boolean? = null,
         rsyncBinary: String = localRsyncBinary,
-        remoteRsyncPath: String? = null
+        remoteRsyncPath: String? = null,
+        readManifestFromStdin: Boolean = false
     ): List<String> = buildList {
         add(rsyncBinary)
         add("--archive")
         add("--verbose")
         add("--progress")
         add("--partial-dir=.rsync-partial")
+        if (readManifestFromStdin) {
+            add("--files-from=-")
+            add("--from0")
+            add("--no-recursive")
+            add("--no-links")
+            add("--no-devices")
+            add("--no-specials")
+        }
 
         if (useChecksum) {
             add("--checksum")

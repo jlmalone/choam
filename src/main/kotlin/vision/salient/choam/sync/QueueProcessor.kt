@@ -606,7 +606,9 @@ class QueueProcessor(
 
         val result = rsyncEngine.transfer(
             sourcePath = entry.sourcePath,
-            targetPath = if (exactDirectoryDestination) "${entry.destinationPath}/" else entry.destinationPath,
+            targetPath = if (directoryMove != null) {
+                "${ManifestWriter.resolveRemoteDirPath(srcFile, entry.destinationPath).trimEnd('/')}/"
+            } else entry.destinationPath,
             targetMachine = remoteMachine,
             route = route,
             bandwidthLimitKBps = effectiveBwLimit,
@@ -615,9 +617,10 @@ class QueueProcessor(
             // per-directory and manufactures a phantom CONFLICT on the next re-move.
             // alwaysExcludedRsyncPatterns() already includes the manifest name.
             excludePatterns = alwaysExcludedRsyncPatterns(),
-            // An exact MOVE destination receives the source contents. A destination
-            // parent receives the source by basename, matching preflight and verification.
-            appendSourceSlash = exactDirectoryDestination
+            // Directory MOVE resolves its destination before passing the exact
+            // relative file list to rsync.
+            appendSourceSlash = directoryMove != null,
+            manifestPaths = directoryMove?.files?.keys
         ) { progress ->
             // Detect file transitions via two signals:
             // 1. fileName changed (primary — works for most files)
