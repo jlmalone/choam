@@ -102,7 +102,7 @@ private data class SharedEnrollment(val format: Int, val originId: String, val r
 @Serializable
 private data class LocalCatalogPublication(val observationIdentity: String, val sharedDigest: String)
 
-private fun catalogObservationIdentity(path: Path): String? = try {
+internal fun catalogObservationIdentity(path: Path): String? = try {
     val attributes = Files.readAttributes(path, "unix:dev,ino,ctime,lastModifiedTime,size,isRegularFile", NOFOLLOW_LINKS)
     if (attributes["isRegularFile"] != true) null else {
         listOf("dev", "ino", "ctime", "lastModifiedTime", "size").joinToString(":") { attributes.getValue(it).toString() }

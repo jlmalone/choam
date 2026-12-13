@@ -223,7 +223,11 @@ An incomplete paged pull saves verified pages and exits with status 75.
 Its revision becomes active only after all manifest pages verify.
 Publishing can read a matching committed Sietch row index directly. Older
 observations and observations without a matching row index still use the
-bounded local JSON ingestion path.
+bounded local JSON ingestion path. For identifiable UTF-8 observations,
+rows and the next record position are committed together in a private
+SQLite stage beside the observation. A deadline can defer ingestion
+without requiring a repeat of the completed prefix. Changed observation
+identity resets the stage. An incomplete stage cannot be published.
 
 Each cycle rotates its starting item across local scans and peer pulls.
 The cursor is stored beside the index under the maintenance lock. A local
