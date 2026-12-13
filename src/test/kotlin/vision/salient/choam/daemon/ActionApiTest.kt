@@ -31,19 +31,19 @@ class ActionApiTest {
     }
 
     @Test
-    fun `catalog-sync POST returns started`() = testApplication {
+    fun `catalog-sync POST is unavailable without a scheduler`() = testApplication {
         application { configureRouting(ChoamConfig()) }
         val response = client.post("/api/catalog-sync")
-        assertEquals(HttpStatusCode.OK, response.status)
-        assertContains(response.bodyAsText(), "started")
+        assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+        assertContains(response.bodyAsText(), "Daemon scheduler not running")
     }
 
     @Test
-    fun `fulfill POST returns started`() = testApplication {
+    fun `fulfill POST directs callers to the CLI`() = testApplication {
         application { configureRouting(ChoamConfig()) }
         val response = client.post("/api/fulfill")
-        assertEquals(HttpStatusCode.OK, response.status)
-        assertContains(response.bodyAsText(), "started")
+        assertEquals(HttpStatusCode.NotImplemented, response.status)
+        assertContains(response.bodyAsText(), "choam fulfill")
     }
 
     @Test
@@ -65,19 +65,19 @@ class ActionApiTest {
     }
 
     @Test
-    fun `peer-check POST returns started`() = testApplication {
+    fun `peer-check POST is unavailable without a scheduler`() = testApplication {
         application { configureRouting(ChoamConfig()) }
         val response = client.post("/api/peer-check")
-        assertEquals(HttpStatusCode.OK, response.status)
-        assertContains(response.bodyAsText(), "started")
+        assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+        assertContains(response.bodyAsText(), "Daemon scheduler not running")
     }
 
     @Test
-    fun `dag-sync POST returns started`() = testApplication {
+    fun `dag-sync POST is unavailable without a scheduler`() = testApplication {
         application { configureRouting(ChoamConfig()) }
         val response = client.post("/api/dag-sync")
-        assertEquals(HttpStatusCode.OK, response.status)
-        assertContains(response.bodyAsText(), "started")
+        assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+        assertContains(response.bodyAsText(), "Daemon scheduler not running")
     }
 
     @Test

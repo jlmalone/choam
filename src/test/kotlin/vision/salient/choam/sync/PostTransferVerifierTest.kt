@@ -206,7 +206,7 @@ class PostTransferVerifierTest {
     }
 
     @Test
-    fun `verifyDirectory returns empty results for empty directory`() {
+    fun `verifyDirectory refuses an empty source manifest`() {
         val dir = createDir("empty-dir-verify")
 
         val machine = vision.salient.choam.config.MachineProfile(
@@ -224,7 +224,7 @@ class PostTransferVerifierTest {
 
         val result = PostTransferVerifier.verifyDirectory(dir, "/dest/dir", machine, route)
         assertEquals(0, result.verified)
-        assertTrue(result.failed.isEmpty())
+        assertEquals(listOf("MOVE source has no eligible files to verify"), result.failed)
         assertTrue(result.hashMismatches.isEmpty())
     }
 
