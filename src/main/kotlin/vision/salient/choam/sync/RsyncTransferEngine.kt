@@ -10,6 +10,7 @@ import vision.salient.choam.network.classifyRsyncExit
 import vision.salient.choam.DEFAULT_BWLIMIT_KBPS
 import vision.salient.choam.lowPriority
 import vision.salient.choam.niceRemote
+import vision.salient.choam.runBounded
 import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
@@ -17,7 +18,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
 private val logger = KotlinLogging.logger {}
@@ -48,8 +48,8 @@ class RsyncTransferEngine {
          * once per host per process; on any failure fall back to the remote default binary,
          * which is exactly the pre-probe behavior.
          */
-        fun probeRemoteRsync(sshUser: String?, host: String, sshPort: Int): String? {
-            val key = "${sshUser ?: ""}@$host:$sshPort"
+        fun probeRemoteRsync(sshUser: String?, host: String, sshPort: Int, requireTrustedHost: Boolean = false): String? {
+            val key = "${sshUser ?: ""}@$host:$sshPort:$requireTrustedHost"
             remoteRsyncCache[key]?.let { return it.ifEmpty { null } }
             val found = runCatching {
                 val target = if (sshUser != null) "$sshUser@$host" else host
@@ -61,16 +61,12 @@ class RsyncTransferEngine {
                     if (sshPort != 22) { add("-p"); add(sshPort.toString()) }
                     add("-o"); add("ConnectTimeout=10")
                     add("-o"); add("BatchMode=yes")
+                    if (requireTrustedHost) { add("-o"); add("StrictHostKeyChecking=yes") }
                     add(target)
                     add(niceRemote("sh -c '${script.replace("'", "'\\''")}'"))
                 }
-                val process = ProcessBuilder(lowPriority(cmd)).start()
-                val output = process.inputStream.bufferedReader().readText().trim()
-                if (!process.waitFor(20, TimeUnit.SECONDS)) {
-                    process.destroyForcibly()
-                    return@runCatching null
-                }
-                output.takeIf { process.exitValue() == 0 && it.startsWith("/") }
+                val result = runBounded(lowPriority(cmd), timeoutSeconds = 20)
+                result.output.trim().takeIf { !result.timedOut && result.exitCode == 0 && it in REAL_RSYNC_PATHS }
             }.getOrNull()
             remoteRsyncCache[key] = found ?: ""
             if (found != null) {
@@ -99,6 +95,7 @@ class RsyncTransferEngine {
         timeoutSeconds: Int? = null,
         appendSourceSlash: Boolean? = null,
         manifestPaths: Set<String>? = null,
+        requireTrustedHost: Boolean = false,
         progressCallback: (TransferProgress) -> Unit = {}
     ): TransferResult {
         // The remote end must also run a real rsync for --partial-dir salvage/reuse to work.
@@ -108,7 +105,7 @@ class RsyncTransferEngine {
             else -> null
         }
         val remoteRsyncPath = remoteEndpoint?.let { (machine, host) ->
-            probeRemoteRsync(machine.sshUser, host, machine.sshPort)
+            probeRemoteRsync(machine.sshUser, host, machine.sshPort, requireTrustedHost)
         }
 
         val command = buildRsyncCommand(
@@ -124,7 +121,8 @@ class RsyncTransferEngine {
             timeoutSeconds = timeoutSeconds,
             appendSourceSlash = appendSourceSlash,
             remoteRsyncPath = remoteRsyncPath,
-            readManifestFromStdin = manifestPaths != null
+            readManifestFromStdin = manifestPaths != null,
+            requireTrustedHost = requireTrustedHost
         )
 
         val wrappedCommand = lowPriority(command)
@@ -215,7 +213,8 @@ class RsyncTransferEngine {
         appendSourceSlash: Boolean? = null,
         rsyncBinary: String = localRsyncBinary,
         remoteRsyncPath: String? = null,
-        readManifestFromStdin: Boolean = false
+        readManifestFromStdin: Boolean = false,
+        requireTrustedHost: Boolean = false
     ): List<String> = buildList {
         add(rsyncBinary)
         add("--archive")
@@ -274,6 +273,7 @@ class RsyncTransferEngine {
                 append("ssh")
                 if (sshPort != 22) append(" -p $sshPort")
                 append(" -o ServerAliveInterval=30 -o ServerAliveCountMax=5")
+                if (requireTrustedHost) append(" -o BatchMode=yes -o StrictHostKeyChecking=yes")
             }
             add("-e")
             add(sshOpts)

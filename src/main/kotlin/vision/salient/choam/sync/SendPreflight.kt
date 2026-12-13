@@ -89,7 +89,8 @@ object SendPreflight {
         destPath: String,
         machine: MachineProfile,
         route: NetworkRoute,
-        manifestPairs: List<Pair<File, String>>? = null
+        manifestPairs: List<Pair<File, String>>? = null,
+        requireTrustedHost: Boolean = manifestPairs != null
     ): PreflightOutcome {
         val user = machine.sshUser ?: run {
             logger.warn { "No SSH user for ${machine.name} — cannot run pre-flight check" }
@@ -107,7 +108,7 @@ object SendPreflight {
         // Auto-skip pre-flight when destination directory doesn't exist.
         // If nothing exists at the destination, every file is NEW — no conflicts possible.
         // This avoids 94K+ individual stat calls for first-time transfers.
-        if (manifestPairs == null && filePairs.size > 1) {
+        if (!requireTrustedHost && filePairs.size > 1) {
             val destDir = if (destPath.endsWith("/")) destPath.dropLast(1) else destPath
             val existsCmd = lowPriority(
                 listOf("ssh") + portArgs + listOf(
@@ -148,7 +149,7 @@ object SendPreflight {
         // ── DIRECTORY CASCADE: manifest fast path + Merkle diff fallback ──
         // If the source is a single directory, try the optimized path before per-file checks.
         val singleSourceDir = if (localPaths.size == 1) File(localPaths[0]).takeIf { it.isDirectory } else null
-        if (manifestPairs == null && singleSourceDir != null) {
+        if (!requireTrustedHost && singleSourceDir != null) {
             val cascadeResult = directoryPreflightCascade(singleSourceDir, destPath, machine, route, filePairs)
             if (cascadeResult != null) return cascadeResult
             // null = cascade couldn't resolve, fall through to per-file check
@@ -157,7 +158,7 @@ object SendPreflight {
         logger.info { "Pre-flight check: ${filePairs.size} file(s) on ${machine.name} (per-file fallback)" }
 
         val perFileResult = if (manifestPairs != null) checkManifestFiles(manifestPairs, machine, route)
-            else runPerFileCheck(filePairs, machine, route)
+            else runPerFileCheck(filePairs, machine, route, requireTrustedHost = requireTrustedHost)
         if (perFileResult == null) {
             // Fail closed: if per-file check failed (truncated SSH output, parse error),
             // we can't safely classify files. Treating this as FallThrough would let
@@ -190,7 +191,8 @@ object SendPreflight {
     fun backupRemoteFiles(
         conflicts: List<SendManifestEntry>,
         machine: MachineProfile,
-        route: NetworkRoute
+        route: NetworkRoute,
+        requireTrustedHost: Boolean = false
     ): Boolean {
         if (conflicts.isEmpty()) return true
 
@@ -214,6 +216,7 @@ object SendPreflight {
                 "-o", "BatchMode=yes",
                 "-o", "ServerAliveInterval=15",
                 "-o", "ServerAliveCountMax=4",
+            ) + (if (requireTrustedHost) listOf("-o", "StrictHostKeyChecking=yes") else emptyList()) + listOf(
                 "$user@$host",
                 niceRemote("sh -c '${renameCommands.replace("'", "'\\''")}'")
             )
@@ -475,7 +478,8 @@ object SendPreflight {
         machine: MachineProfile,
         route: NetworkRoute,
         requireDigest: Boolean = false,
-        timeoutSeconds: Long = SSH_PROBE_TIMEOUT_SEC
+        timeoutSeconds: Long = SSH_PROBE_TIMEOUT_SEC,
+        requireTrustedHost: Boolean = requireDigest
     ): SendPreflightResult? {
         val user = machine.sshUser ?: return null
         val host = route.targetAddress
@@ -490,7 +494,7 @@ object SendPreflight {
                 "-o", "BatchMode=yes",
                 "-o", "ServerAliveInterval=15",
                 "-o", "ServerAliveCountMax=4",
-            ) + (if (requireDigest) listOf("-o", "StrictHostKeyChecking=yes") else emptyList()) + listOf(
+            ) + (if (requireTrustedHost) listOf("-o", "StrictHostKeyChecking=yes") else emptyList()) + listOf(
                 "$user@$host",
                 niceRemote("bash -s")
             )

@@ -66,9 +66,9 @@ class QueueProcessor(
     private val sshReachability = mutableMapOf<String, Reachability>()
 
     /** ICMP may be blocked even when the queue's actual SSH transport works. */
-    private fun sshTransportReachable(machine: MachineProfile, route: NetworkRoute): Boolean {
+    private fun sshTransportReachable(machine: MachineProfile, route: NetworkRoute, requireTrustedHost: Boolean): Boolean {
         val target = machine.sshUser?.let { "$it@${route.targetAddress}" } ?: route.targetAddress
-        val key = "$target:${machine.sshPort}"
+        val key = "$target:${machine.sshPort}:$requireTrustedHost"
         val now = System.currentTimeMillis()
         sshReachability[key]?.let { cached ->
             if (now - cached.checkedAt < 30_000) return cached.reachable
@@ -76,6 +76,7 @@ class QueueProcessor(
         val command = buildList {
             add("ssh")
             add("-o"); add("BatchMode=yes")
+            if (requireTrustedHost) { add("-o"); add("StrictHostKeyChecking=yes") }
             add("-o"); add("ConnectionAttempts=1")
             add("-o"); add("ConnectTimeout=5")
             if (machine.sshPort != 22) { add("-p"); add(machine.sshPort.toString()) }
@@ -268,7 +269,7 @@ class QueueProcessor(
 
         val route = networkDetector.detectBestRoute(localMachine, remoteMachine)
         val connectivity = networkDetector.testConnectivity(route)
-        if (!connectivity.reachable && !sshTransportReachable(remoteMachine, route)) {
+        if (!connectivity.reachable && !sshTransportReachable(remoteMachine, route, entry.mode == TransferMode.MOVE)) {
             echo("  ${entry.id}: ${remoteMachine.name} unreachable — will retry later")
             queue.defer(entry.id, "${remoteMachine.name} unreachable")
             return SingleResult.DEFERRED
@@ -432,7 +433,8 @@ class QueueProcessor(
             manifest.files.keys.map { relative -> srcFile.resolve(relative) to "$destination/$relative" }
         }
         val preflightOutcome = SendPreflight.checkRemoteFiles(
-            listOf(entry.sourcePath), entry.destinationPath, remoteMachine, route, manifestPairs
+            listOf(entry.sourcePath), entry.destinationPath, remoteMachine, route, manifestPairs,
+            requireTrustedHost = entry.mode == TransferMode.MOVE
         )
 
         when (preflightOutcome) {
@@ -469,7 +471,9 @@ class QueueProcessor(
                 }
 
                 if (preflight.hasConflicts && entry.backup) {
-                    val backupOk = SendPreflight.backupRemoteFiles(preflight.conflictFiles, remoteMachine, route)
+                    val backupOk = SendPreflight.backupRemoteFiles(
+                        preflight.conflictFiles, remoteMachine, route, requireTrustedHost = entry.mode == TransferMode.MOVE
+                    )
                     if (!backupOk) {
                         echo("  ${entry.id}: remote backup failed — refusing to overwrite without backup")
                         failWithBackoff(entry, "Remote backup failed — refusing to overwrite without backup")
@@ -624,7 +628,8 @@ class QueueProcessor(
             // Directory MOVE resolves its destination before passing the exact
             // relative file list to rsync.
             appendSourceSlash = directoryMove != null,
-            manifestPaths = directoryMove?.files?.keys
+            manifestPaths = directoryMove?.files?.keys,
+            requireTrustedHost = entry.mode == TransferMode.MOVE
         ) { progress ->
             // Detect file transitions via two signals:
             // 1. fileName changed (primary — works for most files)

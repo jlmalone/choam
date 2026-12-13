@@ -223,7 +223,9 @@ class SendCommand : CliktCommand(
         // ── PRE-FLIGHT SAFETY CHECK ──
         // Default: REFUSE to overwrite. The user must explicitly opt in via --force or --backup.
         var filesToSend: List<String> = expandedSources
-        val preflightOutcome = SendPreflight.checkRemoteFiles(expandedSources, destPath, remoteMachine, route)
+        val preflightOutcome = SendPreflight.checkRemoteFiles(
+            expandedSources, destPath, remoteMachine, route, requireTrustedHost = move
+        )
 
         when (preflightOutcome) {
             is PreflightOutcome.Resolved -> {
@@ -236,7 +238,9 @@ class SendCommand : CliktCommand(
 
                 if (preflight.hasConflicts && backup) {
                     echo("\n  Backing up ${preflight.conflictFiles.size} conflicting remote file(s)...")
-                    val backed = SendPreflight.backupRemoteFiles(preflight.conflictFiles, remoteMachine, route)
+                    val backed = SendPreflight.backupRemoteFiles(
+                        preflight.conflictFiles, remoteMachine, route, requireTrustedHost = move
+                    )
                     if (!backed) {
                         echo("  \u001b[31mRemote backup failed — aborting.\u001b[0m")
                         exitProcess(1)
@@ -346,7 +350,8 @@ class SendCommand : CliktCommand(
                         dryRun = dryRun,
                         // Place the source under the destination by basename (<dest>/<name>),
                         // matching post-transfer verification. Never merge contents into the parent.
-                        appendSourceSlash = false
+                        appendSourceSlash = false,
+                        requireTrustedHost = move
                     ) { progress ->
                         progressMonitor.displayProgress(
                             SyncSession(

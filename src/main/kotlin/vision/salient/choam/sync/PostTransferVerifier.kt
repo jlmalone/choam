@@ -59,7 +59,8 @@ object PostTransferVerifier {
         val portArgs = if (port != 22) listOf("-p", "$port") else emptyList()
         val script = """
             [ -f '$escapedPath' ] && [ ! -L '$escapedPath' ] || exit 1
-            SIZE=${'$'}(stat -f '%z' '$escapedPath' 2>/dev/null || stat -c '%s' '$escapedPath' 2>/dev/null) || exit 1
+            SIZE=${'$'}(stat -c '%s' '$escapedPath' 2>/dev/null) ||
+                SIZE=${'$'}(stat -f '%z' '$escapedPath' 2>/dev/null) || exit 1
             HASH=${'$'}(shasum -a 256 < '$escapedPath' 2>/dev/null) ||
                 HASH=${'$'}(sha256sum < '$escapedPath' 2>/dev/null) || exit 1
             printf '%s|%s\n' "${'$'}SIZE" "${'$'}{HASH%% *}"
@@ -69,6 +70,7 @@ object PostTransferVerifier {
             listOf("ssh") + portArgs + listOf(
                 "-o", "ConnectTimeout=10",
                 "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=yes",
                 // Keepalives so a session that connects then stalls (saturated relay) is
                 // dropped by ssh in ~60s instead of blocking the read forever.
                 "-o", "ServerAliveInterval=15",
@@ -92,7 +94,7 @@ object PostTransferVerifier {
                 return false
             }
 
-            val parts = output.lines().last().trim().split("|")
+            val parts = output.split("|")
             if (parts.size != 2) {
                 logger.warn { "Single-file verification: unparsable output for ${localFile.name}: $output" }
                 return false
@@ -174,7 +176,8 @@ object PostTransferVerifier {
                     val escaped = remoteFull.replace("'", "'\\''")
                     appendLine("""
                         if [ -f '$escaped' ] && [ ! -L '$escaped' ] &&
-                           SIZE=${'$'}(stat -f '%z' '$escaped' 2>/dev/null || stat -c '%s' '$escaped' 2>/dev/null) &&
+                           { SIZE=${'$'}(stat -c '%s' '$escaped' 2>/dev/null) ||
+                             SIZE=${'$'}(stat -f '%z' '$escaped' 2>/dev/null); } &&
                            { HASH=${'$'}(shasum -a 256 < '$escaped' 2>/dev/null) ||
                              HASH=${'$'}(sha256sum < '$escaped' 2>/dev/null); }; then
                             printf '%s|%s|%s\n' '$index' "${'$'}SIZE" "${'$'}{HASH%% *}"
@@ -189,6 +192,7 @@ object PostTransferVerifier {
             val cmd = lowPriority(listOf("ssh") + portArgs + listOf(
                 "-o", "ConnectTimeout=10",
                 "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=yes",
                 "-o", "ServerAliveInterval=15",
                 "-o", "ServerAliveCountMax=4",
                 "$user@$host",

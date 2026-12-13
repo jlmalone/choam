@@ -61,6 +61,10 @@ Run queue processing with a version that supports scoped MOVE claims.
 The SQLite queue refuses an older worker's claim on a filtered entry,
 which may defer entries behind it until the worker is upgraded.
 
+MOVE requires an existing trusted SSH host key for its selected route.
+The connection checks, transfer, verification, and cleanup replay do
+not enroll new host keys.
+
 Registry reconciliation can prove a `sha256:<digest>` location and the
 canonical base32 raw CIDv1 derived from the same full-file SHA-256.
 UnixFS and other identifiers require separate evidence. Their rows are
