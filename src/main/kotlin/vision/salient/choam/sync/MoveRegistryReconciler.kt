@@ -88,7 +88,35 @@ internal object MoveRegistryReconciler {
                     VerifyResult(true, "Exact SHA-256 registry location reconciled")
                 } else {
                     connection.rollback()
-                    VerifyResult(false, "No unambiguous SHA-256 registry change was established")
+                    val alreadyReconciled = connection.prepareStatement(
+                        """
+                        SELECT 1 WHERE NOT EXISTS (
+                            SELECT 1 FROM content_locations WHERE machine_name = ? AND file_path = ? AND cid = ?
+                        ) AND EXISTS (
+                            SELECT 1 FROM content_locations WHERE machine_name = ? AND file_path = ? AND cid = ?
+                              AND (file_size IS NULL OR file_size = ?)
+                        ) AND NOT EXISTS (
+                            SELECT 1 FROM content_locations WHERE machine_name = ? AND file_path = ?
+                              AND (cid <> ? OR (file_size IS NOT NULL AND file_size <> ?))
+                        )
+                        """.trimIndent()
+                    ).use { statement ->
+                        statement.setString(1, sourceMachine)
+                        statement.setString(2, sourcePath)
+                        statement.setString(3, cid)
+                        statement.setString(4, destinationMachine)
+                        statement.setString(5, destinationPath)
+                        statement.setString(6, cid)
+                        statement.setLong(7, fingerprint.size)
+                        statement.setString(8, destinationMachine)
+                        statement.setString(9, destinationPath)
+                        statement.setString(10, cid)
+                        statement.setLong(11, fingerprint.size)
+                        statement.executeQuery().use { it.next() }
+                    }
+                    if (alreadyReconciled && Files.notExists(source, NOFOLLOW_LINKS)) {
+                        VerifyResult(true, "Exact SHA-256 registry location already reconciled")
+                    } else VerifyResult(false, "No unambiguous SHA-256 registry change was established")
                 }
             }
         } catch (_: Exception) {

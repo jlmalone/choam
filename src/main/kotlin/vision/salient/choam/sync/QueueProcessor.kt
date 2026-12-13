@@ -348,7 +348,10 @@ class QueueProcessor(
                     if (!PostTransferVerifier.verifySingleFile(file.toFile(), remoteFile, remoteMachine, route, fingerprint)) {
                         return VerifyResult(false, "Directory MOVE cleanup stopped after $removed files: destination evidence changed")
                     }
-                    val cleanup = journal.remove(fileGuard, remoteMachine.name, remoteFile, entry.id)
+                    val cleanup = journal.remove(
+                        fileGuard, remoteMachine.name, remoteFile, entry.id,
+                        registrySourceMachine = localMachine.name.takeUnless { entry.noCatalog }
+                    )
                     if (!cleanup.passed) {
                         return VerifyResult(false, "Directory MOVE cleanup stopped after $removed files: ${cleanup.detail}")
                     }
@@ -397,8 +400,9 @@ class QueueProcessor(
                 return SingleResult.FAILED
             }
             try {
-                if (MoveCleanupJournal(queue.receiptDatabasePath).hasQueueCleanupAttempt(entry.id)) {
-                    failWithBackoff(entry, "Directory MOVE cleanup already began. Reconcile the recorded attempts before starting a new MOVE.")
+                val previous = MoveCleanupJournal(queue.receiptDatabasePath).latestQueueCleanupAttempt(entry.id)
+                if (previous != null) {
+                    failWithBackoff(entry, "Directory MOVE cleanup already began. Inspect the latest attempt with choam move-cleanup $previous.")
                     return SingleResult.FAILED
                 }
                 DirectoryMoveManifest.capture(srcFile.toPath())

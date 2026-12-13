@@ -3,7 +3,15 @@ package vision.salient.choam.cli
 import com.github.ajalt.clikt.core.CliktCommand
 import com.github.ajalt.clikt.core.CliktError
 import com.github.ajalt.clikt.parameters.arguments.argument
+import com.github.ajalt.clikt.parameters.options.flag
+import com.github.ajalt.clikt.parameters.options.option
+import vision.salient.choam.dag.ConfigResolver
+import vision.salient.choam.network.NetworkDetector
 import vision.salient.choam.sync.MoveCleanupJournal
+import vision.salient.choam.sync.MoveRegistryReconciler
+import vision.salient.choam.sync.PostTransferVerifier
+import vision.salient.choam.sync.QueueRunLock
+import vision.salient.choam.sync.SourceFingerprint
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -11,6 +19,7 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.sql.SQLException
+import java.time.Instant
 import java.util.UUID
 
 class MoveCleanupCommand : CliktCommand(
@@ -18,6 +27,9 @@ class MoveCleanupCommand : CliktCommand(
     help = "Inspect one local MOVE cleanup attempt and the current source path."
 ) {
     private val attemptId by argument(help = "Cleanup attempt UUID from a MOVE diagnostic")
+    private val applyRegistry by option(
+        "--apply-registry", help = "Recheck the destination and reconcile the exact unified registry location."
+    ).flag()
 
     override fun run() {
         val id = try {
@@ -58,5 +70,40 @@ class MoveCleanupCommand : CliktCommand(
         echo("  Cleanup authorized: ${attempt.authorizedAt}")
         echo("  Recorded outcome: ${attempt.outcome ?: "PENDING"}")
         attempt.finishedAt?.let { echo("  Outcome recorded: $it") }
+        if (applyRegistry) reconcile(attempt)
+    }
+
+    private fun reconcile(attempt: MoveCleanupJournal.Attempt) {
+        val sourceMachine = attempt.registrySourceMachine
+            ?: throw CliktError("This attempt has no recorded registry source authority.")
+        if (attempt.outcome != "REMOVAL_CONFIRMED" || attempt.finishedAt == null ||
+            !Files.notExists(Path.of(attempt.sourcePath), NOFOLLOW_LINKS)
+        ) {
+            throw CliktError("Registry replay requires confirmed removal and a currently absent source.")
+        }
+        val config = ConfigResolver.resolve()
+        val local = TargetResolver(config).findLocalMachine()
+        val remote = config.machines.values.distinct().singleOrNull { it.name == attempt.destinationMachine }
+        if (local == null || local.name != sourceMachine || remote == null || local == remote) {
+            throw CliktError("Configured source or destination does not match the recorded attempt.")
+        }
+        val fingerprint = SourceFingerprint(
+            Instant.parse(attempt.sourceMtime), attempt.sourceSize, attempt.sourceSha256
+        )
+        val lock = QueueRunLock()
+        if (!lock.tryAcquire()) throw CliktError("Another queue processor is active.")
+        lock.use {
+            val route = NetworkDetector().detectBestRoute(local, remote)
+            if (!PostTransferVerifier.verifySingleFile(
+                    Path.of(attempt.sourcePath).toFile(), attempt.destinationPath, remote, route, fingerprint
+                )
+            ) throw CliktError("Current destination bytes could not be verified.")
+            val result = MoveRegistryReconciler.reconcile(
+                Path.of(System.getProperty("user.home"), ".choam", "unified_registry.db"),
+                sourceMachine, attempt.sourcePath, remote.name, attempt.destinationPath, fingerprint
+            )
+            if (!result.passed) throw CliktError(result.detail)
+            echo(result.detail)
+        }
     }
 }

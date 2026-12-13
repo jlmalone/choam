@@ -24,11 +24,22 @@ internal class MoveCleanupJournal(
         val destinationPath: String,
         val authorizedAt: String,
         val outcome: String?,
-        val finishedAt: String?
+        val finishedAt: String?,
+        val registrySourceMachine: String?
     )
 
     private fun readConnection(): Connection =
         DriverManager.getConnection("jdbc:sqlite:${database.toAbsolutePath().toUri()}?mode=ro")
+
+    private fun hasRegistrySourceColumn(connection: Connection): Boolean =
+        connection.createStatement().use { statement ->
+            statement.executeQuery("PRAGMA table_info(move_cleanup_attempts)").use { rows ->
+                while (rows.next()) {
+                    if (rows.getString("name") == "registry_source_machine") return true
+                }
+                false
+            }
+        }
 
     fun findAttempt(id: UUID): Attempt? {
         if (Files.notExists(database)) return null
@@ -38,10 +49,12 @@ internal class MoveCleanupJournal(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'move_cleanup_attempts'"
                 ).use { if (!it.next()) return null }
             }
+            val sourceMachine = if (hasRegistrySourceColumn(connection)) "registry_source_machine" else "NULL"
             connection.prepareStatement(
                 """
                 SELECT attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
-                       source_sha256, destination_machine, destination_path, authorized_at, outcome, finished_at
+                       source_sha256, destination_machine, destination_path, authorized_at, outcome, finished_at,
+                       $sourceMachine
                 FROM move_cleanup_attempts WHERE attempt_id = ?
                 """.trimIndent()
             ).use { statement ->
@@ -51,7 +64,8 @@ internal class MoveCleanupJournal(
                     Attempt(
                         rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4),
                         rows.getLong(5), rows.getString(6), rows.getString(7), rows.getString(8),
-                        rows.getString(9), rows.getString(10), rows.getString(11), rows.getString(12)
+                        rows.getString(9), rows.getString(10), rows.getString(11), rows.getString(12),
+                        rows.getString(13)
                     )
                 }
             }
@@ -79,10 +93,20 @@ internal class MoveCleanupJournal(
                         destination_path TEXT NOT NULL,
                         authorized_at TEXT NOT NULL,
                         outcome TEXT,
-                        finished_at TEXT
+                        finished_at TEXT,
+                        registry_source_machine TEXT
                     )
                     """.trimIndent()
                 )
+            }
+            if (!hasRegistrySourceColumn(connection)) {
+                try {
+                    connection.createStatement().use {
+                        it.executeUpdate("ALTER TABLE move_cleanup_attempts ADD COLUMN registry_source_machine TEXT")
+                    }
+                } catch (error: SQLException) {
+                    if (!hasRegistrySourceColumn(connection)) throw error
+                }
             }
             return connection
         } catch (error: SQLException) {
@@ -117,12 +141,12 @@ internal class MoveCleanupJournal(
         }
     }
 
-    fun hasQueueCleanupAttempt(queueEntryId: String): Boolean = connection().use { connection ->
+    fun latestQueueCleanupAttempt(queueEntryId: String): String? = connection().use { connection ->
         connection.prepareStatement(
-            "SELECT 1 FROM move_cleanup_attempts WHERE queue_entry_id = ? LIMIT 1"
+            "SELECT attempt_id FROM move_cleanup_attempts WHERE queue_entry_id = ? ORDER BY rowid DESC LIMIT 1"
         ).use { statement ->
             statement.setString(1, queueEntryId)
-            statement.executeQuery().use { it.next() }
+            statement.executeQuery().use { if (it.next()) it.getString(1) else null }
         }
     }
 
@@ -131,7 +155,8 @@ internal class MoveCleanupJournal(
         guard: SourceGuard,
         destinationMachine: String,
         destinationPath: String,
-        queueEntryId: String? = null
+        queueEntryId: String? = null,
+        registrySourceMachine: String? = null
     ): VerifyResult {
         val fingerprint = guard.fingerprint
         val digest = fingerprint.sha256 ?: return VerifyResult(false, "Missing cleanup source digest")
@@ -143,8 +168,8 @@ internal class MoveCleanupJournal(
                     """
                     INSERT INTO move_cleanup_attempts
                         (attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
-                         source_sha256, destination_machine, destination_path, authorized_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         source_sha256, destination_machine, destination_path, authorized_at, registry_source_machine)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """.trimIndent()
                 ).use { statement ->
                     statement.setString(1, attempt)
@@ -160,6 +185,7 @@ internal class MoveCleanupJournal(
                     } else destinationPath
                     statement.setString(9, destination)
                     statement.setString(10, Instant.now().toString())
+                    statement.setString(11, registrySourceMachine)
                     check(statement.executeUpdate() == 1)
                 }
             }
