@@ -214,11 +214,15 @@ object SendPreflight {
         val timestamp = java.time.LocalDateTime.now()
             .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
 
-        val renameCommands = conflicts.joinToString("; ") { entry ->
+        fun quote(value: String) = "'" + value.replace("'", "'\\''") + "'"
+        val renameCommands = conflicts.mapIndexed { index, entry ->
             val remotePath = entry.remotePath
             val backupPath = "${remotePath}.backup_$timestamp"
-            "mv '$remotePath' '$backupPath' && echo 'BACKED_UP:$remotePath'"
-        }
+            val source = quote(remotePath)
+            val backup = quote(backupPath)
+            "test ! -e $backup && test ! -L $backup && mv -n -- $source $backup && " +
+                "test ! -e $source && test ! -L $source && printf '%s\\n' 'BACKED_UP:$index'"
+        }.joinToString(" && ")
 
         val portArgs = if (port != 22) listOf("-p", "$port") else emptyList()
         val cmd = lowPriority(
@@ -235,13 +239,14 @@ object SendPreflight {
 
         return try {
             val res = runBounded(cmd, timeoutSeconds = SSH_PROBE_TIMEOUT_SEC)
-            if (res.timedOut) {
-                logger.error { "Remote backup timed out — cannot confirm backup, refusing to overwrite (source kept)" }
+            val receipts = res.output.lineSequence().filter { it.isNotBlank() }.toList()
+            val expected = conflicts.indices.map { "BACKED_UP:$it" }
+            if (!res.ok || receipts != expected) {
+                logger.error { "Remote backup was incomplete, refusing to overwrite (source kept)" }
                 return false
             }
-            val backedUp = res.output.lines().count { it.startsWith("BACKED_UP:") }
-            logger.info { "Backed up $backedUp/${conflicts.size} remote files on ${machine.name}" }
-            res.exitCode == 0
+            logger.info { "Backed up ${receipts.size}/${conflicts.size} remote files on ${machine.name}" }
+            true
         } catch (e: Exception) {
             logger.error { "Remote backup failed: ${e.message}" }
             false
