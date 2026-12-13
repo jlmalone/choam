@@ -176,6 +176,29 @@ private class PublishCatalog : CliktCommand(name = "publish") {
         return false
     }
 
+    private fun activateLocalPages(
+        indexPath: Path, directory: Path, manifest: PagedCatalog, digest: String, receipt: CatalogScanReceipt?,
+    ) {
+        if (installFirstLocalIndex(indexPath, directory, manifest, digest, receipt)) return
+        val stage = catalogPageStage(indexPath)
+        Files.createDirectories(stage)
+        require(Files.isDirectory(stage, NOFOLLOW_LINKS))
+        Files.setPosixFilePermissions(stage, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
+        // The publication lock serializes this stage. Peer pulls use a separate stage name and lock.
+        val name = "${manifest.root}.local-prepared.$digest.db"
+        val prepared = stage.resolve(name)
+        retireSupersededPreparation(stage, manifest.root, name, kind = "local-prepared")
+        val pages = prepareCatalogPages(prepared, directory, manifest, digest, ::checkPublishTime, discardInvalid = false)
+        if (pages < manifest.pages.size) throw CliktError(
+            "Prepared $pages/${manifest.pages.size} local catalog pages. Active revision preserved.",
+            statusCode = CATALOG_DEFERRED_STATUS,
+        )
+        activateVerifiedPages(indexPath, manifest, digest, prepared, deadline, ::checkPublishTime) { db ->
+            if (receipt != null) recordCatalogFreshness(db, receipt, Instant.parse(receipt.validatedAt), peer = false)
+        }
+        Files.deleteIfExists(prepared)
+    }
+
     private fun publish(
         local: CatalogObservation, scope: SharedEnrollment, observationPath: Path,
         observationIdentity: String?, validation: PublishedObservationValidation?,
@@ -263,9 +286,9 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                         } else null
                         if (replay != null) {
                             activateDelta(localIndex, replay)
-                        } else if (previousPages == null ||
-                            !installFirstLocalIndex(localIndex, directory, previousPages, existingDigest, scanReceipt(existingDigest))
-                        ) {
+                        } else if (previousPages != null) {
+                            activateLocalPages(localIndex, directory, previousPages, existingDigest, scanReceipt(existingDigest))
+                        } else {
                             activateSnapshot(localIndex, header, existingDigest, locations, count, deadline = deadline)
                         }
                     }
@@ -322,8 +345,8 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                         CatalogCursor(incremental.baseRevision, incremental.baseDigest, false)
                     ) {
                         activateDelta(localIndex, incremental)
-                    } else if (!installFirstLocalIndex(localIndex, directory, manifest, pagedDigest, scanReceipt(pagedDigest))) {
-                        activateSnapshot(localIndex, header, pagedDigest, locations, count, deadline = deadline)
+                    } else {
+                        activateLocalPages(localIndex, directory, manifest, pagedDigest, scanReceipt(pagedDigest))
                     }
                     publishFreshness(pagedDigest)
                     echo("Published paged catalog revision $revision")
@@ -619,14 +642,9 @@ private class PullCatalog : CliktCommand(name = "pull") {
         try {
             val receiptTime = receipt?.takeIf { it.revision == manifest.revision && it.digest == digest }
                 ?.let(::peerReceiptTime)
-            val saveReceipt: (Connection) -> Unit = { db ->
+            activateVerifiedPages(indexPath, manifest, digest, preparedIndex, deadline, ::checkPullTime) { db ->
                 if (receipt != null && receiptTime != null) recordCatalogFreshness(db, receipt, receiptTime, peer = true)
             }
-            val delta = comparePreparedCatalog(indexPath, preparedIndex, manifest, digest, ::checkPullTime)
-            if (delta != null) activateDelta(indexPath, delta, deadline, saveReceipt)
-            else activateSnapshot(indexPath, manifest.header(), digest,
-                expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size, deadline = deadline,
-                beforeCommit = saveReceipt)
         } catch (failure: SQLException) {
             if (!failure.isIndexContention()) throw failure
             throw CliktError("Catalog index is busy. Verified pages retained.", statusCode = CATALOG_DEFERRED_STATUS)
@@ -863,6 +881,7 @@ private fun prepareInitialCatalog(
 
 private fun prepareCatalogPages(
     path: Path, directory: Path, manifest: PagedCatalog, manifestDigest: String, checkTime: () -> Unit,
+    discardInvalid: Boolean = true,
 ): Int {
     checkTime()
     require(Files.notExists(path, NOFOLLOW_LINKS) || Files.isRegularFile(path, NOFOLLOW_LINKS)) {
@@ -923,8 +942,8 @@ private fun prepareCatalogPages(
         for (page in manifest.pages.asSequence().drop(pages).take(MAX_PAGES_PREPARED_PER_PULL)) {
             checkTime()
             val cached = directory.resolve(pageName(manifest.root, page.digest))
-            if (Files.notExists(cached, NOFOLLOW_LINKS)) break
-            val entries = readVerifiedPage(cached, page, discardInvalid = true)
+            if (discardInvalid && Files.notExists(cached, NOFOLLOW_LINKS)) break
+            val entries = readVerifiedPage(cached, page, discardInvalid)
             db.prepareStatement("INSERT INTO incoming_locations VALUES (?,?,?,?)").use { statement ->
                 for (entry in entries) {
                     validateLocation(entry)
@@ -1318,6 +1337,17 @@ private fun readCursor(path: Path, origin: String, root: String): CatalogCursor?
 private enum class ComparisonPhase { UPSERTS, REMOVALS, READY, FULL_MERGE }
 
 private data class CatalogComparison(val phase: ComparisonPhase, val after: String, val bytes: Long)
+
+private fun activateVerifiedPages(
+    indexPath: Path, manifest: PagedCatalog, digest: String, preparedIndex: Path,
+    deadline: Long?, checkTime: () -> Unit, beforeCommit: (Connection) -> Unit,
+) {
+    val delta = comparePreparedCatalog(indexPath, preparedIndex, manifest, digest, checkTime)
+    if (delta != null) activateDelta(indexPath, delta, deadline, beforeCommit)
+    else activateSnapshot(indexPath, manifest.header(), digest,
+        expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size,
+        deadline = deadline, beforeCommit = beforeCommit)
+}
 
 private fun comparePreparedCatalog(
     indexPath: Path, preparedIndex: Path, manifest: PagedCatalog, digest: String, checkTime: () -> Unit,
