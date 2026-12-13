@@ -64,14 +64,17 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             "-cp", System.getProperty("java.class.path"), "vision.salient.choam.MainKt", "offline-catalog",
         )
         var failures = 0
+        var permissionRequired = false
         for ((position, enrollment) in config.enrollmentPaths.withIndex()) {
             val scan = listOf(
                 config.sietchExecutable, "observe", "--max-seconds", config.scanSeconds.toString(),
                 "--max-entries", config.maxEntries.toString(), "--max-hash-bytes", config.maxHashBytes.toString(),
                 enrollment,
             )
-            if (!stage("scan ${position + 1}", scan, config.scanSeconds + 12, deadline) ||
-                !stage("publish ${position + 1}", choam + listOf("publish", enrollment, config.indexPath), 8, deadline)
+            val scanStatus = stage("scan ${position + 1}", scan, config.scanSeconds + 12, deadline)
+            if (scanStatus == 77) permissionRequired = true
+            if (scanStatus != 0 ||
+                stage("publish ${position + 1}", choam + listOf("publish", enrollment, config.indexPath), 8, deadline) != 0
             ) failures++
         }
         for ((position, peer) in config.peers.withIndex()) {
@@ -79,16 +82,20 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 "pull", "--ssh-config", config.sshConfigPath,
                 peer.host, peer.origin, peer.root, config.indexPath,
             )
-            if (!stage("pull ${position + 1}", pull, 34, deadline)) failures++
+            if (stage("pull ${position + 1}", pull, 34, deadline) != 0) failures++
+        }
+        if (permissionRequired) {
+            throw CliktError("$failures maintenance stages did not complete. Restore the scheduled scanner's volume and state access.",
+                statusCode = 77)
         }
         if (failures != 0) throw CliktError("$failures maintenance stages did not complete")
     }
 
-    private fun stage(label: String, command: List<String>, seconds: Long, deadline: Long): Boolean {
+    private fun stage(label: String, command: List<String>, seconds: Long, deadline: Long): Int? {
         var status: Int? = null
         val elapsed = measureTimeMillis {
             val remaining = minOf(TimeUnit.SECONDS.toNanos(seconds), deadline - System.nanoTime())
-            if (remaining <= 0) return false
+            if (remaining <= 0) return null
             runCatching {
                 val process = ProcessBuilder(listOf("/usr/bin/nice", "-n", "19") + command).inheritIO().start()
                 try {
@@ -102,6 +109,6 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             }.onFailure { echo("$label could not complete: ${it.javaClass.simpleName}", err = true) }
         }
         echo("$label elapsedMs=$elapsed exit=${status ?: "timeout-or-launch-failure"}", err = true)
-        return status == 0
+        return status
     }
 }
