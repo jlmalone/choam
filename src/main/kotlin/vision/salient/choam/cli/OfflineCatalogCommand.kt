@@ -185,6 +185,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
         Files.createDirectories(directory)
         val path = directory.resolve("${local.rootId}.json")
         val localReceipt = observationPath.resolveSibling("choam-publication-receipt.json")
+        val packingPath = observationPath.resolveSibling("choam-page-packing.json")
         fun rememberPublication(digest: String) {
             if (withdraw || observationIdentity == null || catalogObservationIdentity(observationPath) != observationIdentity) return
             writePublication(localReceipt, Json.encodeToString(LocalCatalogPublication.serializer(), LocalCatalogPublication(observationIdentity, digest)))
@@ -283,7 +284,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 val payload = snapshot?.let { Json.encodeToString(SharedCatalog.serializer(), it) }
                 val envelope = payload?.let { encodeEnvelope(1, it) }
                 if (snapshot == null || payload == null || envelope == null || envelope.toByteArray().size > MAX_SNAPSHOT_BYTES) {
-                    val paged = publishPages(directory, header, locations, count, ::checkPublishTime)
+                    val paged = publishPages(directory, header, local, observationIdentity, packingPath, ::checkPublishTime)
                     val published = decodeEnvelope(paged)
                     val manifest = decodePagedCatalog(published)
                     val delta = previousPages?.let {
@@ -302,6 +303,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                         Files.deleteIfExists(directory.resolve("${header.root}.${previous.revision}.delta"))
                     }
                     writePublication(path, paged)
+                    Files.deleteIfExists(packingPath)
                     val pagedDigest = published.digest
                     rememberPublication(pagedDigest)
                     writePublication(directory.resolve("${header.root}.head"), "$revision $pagedDigest")
@@ -328,6 +330,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     }
                 }
                 writePublication(path, envelope)
+                Files.deleteIfExists(packingPath)
                 rememberPublication(digest(payload))
                 writePublication(directory.resolve("${snapshot.root}.head"), "$revision ${digest(payload)}")
                 pruneDeltas(directory, snapshot.root, revision)
@@ -1048,15 +1051,43 @@ private fun legacyCatalog(header: SharedCatalog, locations: Sequence<SharedLocat
     return header.copy(locations = entries)
 }
 
+@Serializable
+private data class PackedPage(val ref: CatalogPageRef, val fileIdentity: String)
+
+@Serializable
+private data class CatalogPackingProgress(
+    val observationIdentity: String, val stableBoundaries: Boolean, val lastPath: String?, val pages: List<PackedPage>,
+)
+
 private fun publishPages(
-    directory: Path, snapshot: SharedCatalog, locations: Sequence<SharedLocation>, count: Int,
-    checkTime: () -> Unit,
+    directory: Path, snapshot: SharedCatalog, observation: CatalogObservation, observationIdentity: String?,
+    checkpointPath: Path, checkTime: () -> Unit,
 ): String {
+    val saved = if (observationIdentity != null && Files.isRegularFile(checkpointPath, NOFOLLOW_LINKS) &&
+        Files.size(checkpointPath) <= 2 * 1024 * 1024
+    ) runCatching {
+        Json.decodeFromString<CatalogPackingProgress>(readBounded(checkpointPath)).takeIf { saved ->
+            saved.observationIdentity == observationIdentity && saved.pages.size <= MAX_CATALOG_PAGES &&
+                (saved.lastPath == null) == saved.pages.isEmpty() &&
+                saved.pages.all { page ->
+                    page.ref.digest.matches(sha256Pattern) && page.ref.entries in 1..512 &&
+                        page.ref.bytes in 1..MAX_CATALOG_PAGE_BYTES &&
+                        catalogObservationIdentity(directory.resolve(pageName(snapshot.root, page.ref.digest))) == page.fileIdentity
+                }
+        }
+    }.getOrNull() else null
+    fun save(stable: Boolean, lastPath: String?, pages: List<PackedPage>) {
+        if (observationIdentity == null) return
+        val progress = CatalogPackingProgress(observationIdentity, stable, lastPath, pages)
+        writePublication(checkpointPath, Json.encodeToString(CatalogPackingProgress.serializer(), progress))
+    }
     val manifest = try {
-        packCatalogPages(directory, snapshot, locations, count, stableBoundaries = true, checkTime = checkTime)
+        packCatalogPages(directory, snapshot, observation, saved, saved?.stableBoundaries ?: true, checkTime, ::save)
     } catch (_: CatalogPageBudgetExceeded) {
+        if (saved?.stableBoundaries == false) throw CatalogPageBudgetExceeded()
         // Preserve the capacity of the fixed-boundary layout for dense catalogs.
-        packCatalogPages(directory, snapshot, locations, count, stableBoundaries = false, checkTime = checkTime)
+        save(false, null, emptyList())
+        packCatalogPages(directory, snapshot, observation, null, false, checkTime, ::save)
     }
     return encodeEnvelope(PAGED_CATALOG_FORMAT, Json.encodeToString(PagedCatalog.serializer(), manifest))
 }
@@ -1064,11 +1095,15 @@ private fun publishPages(
 private class CatalogPageBudgetExceeded : IllegalArgumentException("Catalog exceeds the paged publication budget")
 
 private fun packCatalogPages(
-    directory: Path, snapshot: SharedCatalog, locations: Sequence<SharedLocation>, count: Int, stableBoundaries: Boolean,
-    checkTime: () -> Unit,
+    directory: Path, snapshot: SharedCatalog, observation: CatalogObservation, saved: CatalogPackingProgress?,
+    stableBoundaries: Boolean, checkTime: () -> Unit,
+    save: (Boolean, String?, List<PackedPage>) -> Unit,
 ): PagedCatalog {
-    val pages = mutableListOf<CatalogPageRef>()
-    var bytes = 0L
+    val count = observation.count
+    val pages = saved?.pages.orEmpty().toMutableList()
+    var bytes = pages.sumOf { it.ref.bytes.toLong() }
+    var lastPath = saved?.lastPath
+    var savedPageCount = pages.size
     fun addPage(entries: List<SharedLocation>) {
         checkTime()
         val payload = Json.encodeToString(pageSerializer, entries)
@@ -1081,7 +1116,8 @@ private fun packCatalogPages(
             if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
                 Files.size(path) != page.bytes.toLong() || readBounded(path) != payload
             ) writePublication(path, payload)
-            pages.add(page)
+            val identity = catalogObservationIdentity(path) ?: error("Packed catalog page identity is unavailable")
+            pages.add(PackedPage(page, identity))
         } else {
             require(entries.size > 1) { "One catalog entry exceeds page capacity" }
             val midpoint = entries.size / 2
@@ -1089,30 +1125,51 @@ private fun packCatalogPages(
             addPage(entries.subList(midpoint, entries.size))
         }
     }
-    if (stableBoundaries) {
-        // An insertion can shift a fixed-size page boundary for the entire
-        // remainder of the catalog. Anchor boundaries to paths so they can
-        // align again once both revisions encounter an eligible boundary.
-        val minimum = maxOf(256, (count.toLong() + MAX_CATALOG_PAGES - 1) / MAX_CATALOG_PAGES).toInt()
-        val pending = ArrayList<SharedLocation>(512)
-        for (location in locations) {
-            pending.add(location)
-            val hash = location.path.hashCode()
-            val anchorsPage = ((hash xor (hash ushr 16)) and 127) == 0
-            if (pending.size == 512 || pending.size >= minimum && anchorsPage) {
-                addPage(pending)
-                pending.clear()
-            }
+    fun finishGroup(entries: List<SharedLocation>) {
+        val previousSize = pages.size
+        try {
+            addPage(entries)
+        } catch (deferred: CliktError) {
+            while (pages.size > previousSize) pages.removeAt(pages.lastIndex)
+            throw deferred
         }
-        if (pending.isNotEmpty()) addPage(pending)
-    } else {
-        locations.chunked(512).forEach(::addPage)
+        lastPath = entries.last().path
+        if (pages.size - savedPageCount >= 16) {
+            save(stableBoundaries, lastPath, pages)
+            savedPageCount = pages.size
+        }
+    }
+    val locations = observation.locations(lastPath, pages.sumOf { it.ref.entries })
+    try {
+        if (stableBoundaries) {
+            // A suitable path lets adjacent revisions align again after an edit.
+            val minimum = maxOf(256, (count.toLong() + MAX_CATALOG_PAGES - 1) / MAX_CATALOG_PAGES).toInt()
+            val pending = ArrayList<SharedLocation>(512)
+            for (location in locations) {
+                pending.add(location)
+                val hash = location.path.hashCode()
+                val anchorsPage = ((hash xor (hash ushr 16)) and 127) == 0
+                if (pending.size == 512 || pending.size >= minimum && anchorsPage) {
+                    finishGroup(pending)
+                    pending.clear()
+                }
+            }
+            if (pending.isNotEmpty()) finishGroup(pending)
+        } else {
+            locations.chunked(512).forEach(::finishGroup)
+        }
+    } catch (deferred: CliktError) {
+        if (deferred.statusCode == CATALOG_DEFERRED_STATUS && pages.size != savedPageCount) {
+            save(stableBoundaries, lastPath, pages)
+        }
+        throw deferred
     }
     val manifest = PagedCatalog(
         snapshot.origin, snapshot.root, snapshot.revision, snapshot.observedAt,
-        count, pages,
+        count, pages.map { it.ref },
     )
     validatePagedCatalog(manifest)
+    if (pages.size != savedPageCount) save(stableBoundaries, lastPath, pages)
     return manifest
 }
 

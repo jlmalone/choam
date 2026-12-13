@@ -17,7 +17,7 @@ internal interface CatalogObservation : AutoCloseable {
     val revision: Long
     val observedAt: String
     val count: Int
-    fun locations(): Sequence<SharedLocation>
+    fun locations(afterPath: String? = null, completedRows: Int = 0): Sequence<SharedLocation>
 }
 
 internal fun openCatalogObservation(path: Path): CatalogObservation =
@@ -30,7 +30,7 @@ private class IndexedCatalogObservation(private val rows: PublishedObservationRo
     override val observedAt = rows.summary.observedAt
     override val count = rows.summary.fileCount
 
-    override fun locations(): Sequence<SharedLocation> = rows.files().map {
+    override fun locations(afterPath: String?, completedRows: Int): Sequence<SharedLocation> = rows.filesAfter(afterPath, completedRows).map {
         SharedLocation(it.relativePath, it.sha256, it.size, it.verifiedAt).also(::validateLocation)
     }
 
@@ -47,8 +47,8 @@ internal class CatalogObservationStage private constructor(
     override val observedAt: String,
     override val count: Int,
 ) : CatalogObservation {
-    override fun locations(): Sequence<SharedLocation> = sequence {
-        var after = ByteArray(0)
+    override fun locations(afterPath: String?, completedRows: Int): Sequence<SharedLocation> = sequence {
+        var after = afterPath?.toByteArray(Charsets.UTF_16BE) ?: ByteArray(0)
         while (true) {
             val batch = connection.prepareStatement(
                 "SELECT sort_key, path, sha256, size, verified_at FROM locations WHERE sort_key > ? ORDER BY sort_key LIMIT 512"
