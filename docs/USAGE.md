@@ -181,11 +181,19 @@ Start at the beginning after compacting or replacing the journal database.
 The report includes the catalog entry's content verification timestamp and
 its order relative to the MOVE verification record. A recent catalog
 observation can reuse a digest verified before the MOVE.
-Schema 4 also supports an explicit local metadata probe. Use
+The report also supports an explicit local metadata probe. Use
 `--local-root-identity <device:inode>` with a trusted Unix device and inode
-record for the enrolled root. Without the option, reconciliation only reads
-the journal and catalog. With it, the root must resolve to the supplied path
+record for the enrolled root. The root must resolve to the supplied path
 and match that identity before inspecting up to one local path per finding.
 If the root changes during the probe, path observations are discarded.
 These are filesystem metadata observations. A matching size does not confirm
 current file content or readability. Probes perform no remote calls.
+
+Schema 5 accepts `--storage-observations <absolute-cache-path>` together with
+`--destination-mount <absolute-mount-path>`. It reads a local Server Monitor
+storage cache and finds the exact mount under the same enrolled UUID as the
+catalog origin. It records the observation's time and its order relative to
+each MOVE verification record. An absent mount was absent from the cached
+listing. This does not establish present availability or the identity of the
+physical device behind a mount path. With neither optional check configured,
+reconciliation only reads the journal and catalog.

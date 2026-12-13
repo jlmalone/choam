@@ -35,6 +35,12 @@ internal class OfflineReconcileCommand : CliktCommand(
     private val localRootIdentity by option(
         "--local-root-identity", help = "Probe this local root and its reported paths only when its Unix device:inode matches."
     )
+    private val storageObservations by option(
+        "--storage-observations", help = "Read a local Server Monitor storage observation cache."
+    )
+    private val destinationMount by option(
+        "--destination-mount", help = "Expected absolute mount path containing the destination catalog root."
+    )
 
     @Serializable
     private data class Finding(
@@ -45,6 +51,7 @@ internal class OfflineReconcileCommand : CliktCommand(
         val identityEvidence: String,
         val catalogContentVerifiedAt: String?, val catalogContentVerificationOrder: String?,
         val expectedSize: Long, val localPathObservation: String?,
+        val fleetObservationOrder: String?,
     )
 
     @Serializable
@@ -52,6 +59,7 @@ internal class OfflineReconcileCommand : CliktCommand(
         val schema: Int, val origin: String, val root: String,
         val catalogRevision: Long?, val catalogObservedAt: String?,
         val localRootObservation: String?, val localObservationStartedAt: String?,
+        val fleetStorage: FleetStorageObservation?,
         val scanned: Int, val cursor: Long, val more: Boolean, val findings: List<Finding>,
     )
 
@@ -74,6 +82,19 @@ internal class OfflineReconcileCommand : CliktCommand(
         }
         val scope = Path.of(rootPath)
         require(scope.isAbsolute && scope.normalize() == scope) { "Expected an absolute normalized destination root" }
+        val cache = storageObservations?.let { Path.of(it) }
+        val mount = destinationMount?.let { Path.of(it) }
+        require((cache == null) == (mount == null)) {
+            "Supply --storage-observations and --destination-mount together"
+        }
+        require(cache == null || (cache.isAbsolute && cache.normalize() == cache)) {
+            "Expected an absolute normalized storage observation cache path"
+        }
+        require(mount == null || (mount.isAbsolute && mount.normalize() == mount && scope.startsWith(mount))) {
+            "Expected an absolute normalized mount path containing the destination root"
+        }
+        val fleet = if (cache != null && mount != null) FleetStorageObservation.read(cache, origin, mount) else null
+        val fleetTime = fleet?.observedAt?.let(Instant::parse)
         val expectedLocalIdentity = localRootIdentity
         require(expectedLocalIdentity == null || expectedLocalIdentity.matches(Regex("-?[0-9]+:-?[0-9]+"))) {
             "Expected a Unix device:inode identity"
@@ -99,13 +120,14 @@ internal class OfflineReconcileCommand : CliktCommand(
                         row.queueEntryId, row.authorizedAt, row.finishedAt, row.registryReconciledAt,
                         if (row.destinationOrigin != null) "RECORDED_ORIGIN_BINDING" else "REQUESTED_MACHINE_MAPPING",
                         comparison.verifiedAt, comparison.verificationOrder,
-                        row.size, null,
+                        row.size, null, fleetTime?.let { comparisonOrder(it, row.authorizedAt, now) },
                     )
                 }
                 Report(
-                    schema = 4, origin = origin, root = root,
+                    schema = 5, origin = origin, root = root,
                     catalogRevision = catalog?.revision, catalogObservedAt = catalog?.observedAt,
                     localRootObservation = initialRoot, localObservationStartedAt = localStarted,
+                    fleetStorage = fleet,
                     scanned = minOf(rows.size, limit), cursor = rows.take(limit).lastOrNull()?.number ?: after,
                     more = rows.size > limit, findings = findings,
                 )
@@ -121,6 +143,15 @@ internal class OfflineReconcileCommand : CliktCommand(
             echo(Json.encodeToString(Report.serializer(), report))
         } catch (error: SQLException) {
             throw CliktError("Could not read the local MOVE journal or offline catalog index.")
+        }
+    }
+
+    private fun comparisonOrder(observed: Instant, recordedAt: String, now: Instant): String {
+        val recorded = runCatching { Instant.parse(recordedAt) }.getOrNull()
+        return when {
+            recorded == null || recorded > now || observed == recorded -> "UNKNOWN"
+            observed < recorded -> "BEFORE_MOVE_VERIFICATION_RECORD"
+            else -> "AFTER_MOVE_VERIFICATION_RECORD"
         }
     }
 
