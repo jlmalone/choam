@@ -331,6 +331,7 @@ internal class MoveCleanupJournal(
     fun removeAndReconcile(
         guard: SourceGuard, sourceMachine: String?, destinationMachine: String, destinationPath: String,
         queueEntryId: String? = null,
+        reverifyDestination: () -> Boolean,
     ): CleanupResult {
         val destination = if (destinationPath.endsWith("/")) {
             destinationPath + Path.of(guard.sourcePath).fileName
@@ -352,6 +353,9 @@ internal class MoveCleanupJournal(
                 initial.detail == MoveRegistryReconciler.SOURCE_CONFLICT
             ) {
                 unixFsCid = MoveUnixFsProof.capture(guard)
+            }
+            if (unixFsCid != null && !reverifyDestination()) {
+                return CleanupResult(VerifyResult(false, "Destination could not be reverified after UnixFS import. Source retained."), null)
             }
             val checked = unixFsCid?.let(::checkLocations) ?: initial
             if (!checked.passed) {

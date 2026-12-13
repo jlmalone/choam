@@ -426,7 +426,11 @@ class SendCommand : CliktCommand(
                             if (verified) {
                                 val cleanup = MoveCleanupJournal().removeAndReconcile(
                                     guard, localMachine.name.takeUnless { noCatalog }, remoteMachine.name, destPath
-                                )
+                                ) {
+                                    PostTransferVerifier.verifySingleFile(
+                                        srcFile, destPath, remoteMachine, route, guard.fingerprint
+                                    )
+                                }
                                 cleanup.registry?.takeUnless { it.passed }?.let { echo("  Registry pending: ${it.detail}") }
                                 if (!cleanup.removal.passed) {
                                     echo("  ${cleanup.removal.detail}")

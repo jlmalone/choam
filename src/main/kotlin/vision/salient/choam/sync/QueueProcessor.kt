@@ -355,7 +355,9 @@ class QueueProcessor(
                     }
                     val cleanup = journal.removeAndReconcile(
                         fileGuard, localMachine.name.takeUnless { entry.noCatalog }, remoteMachine.name, remoteFile, entry.id
-                    )
+                    ) {
+                        PostTransferVerifier.verifySingleFile(file.toFile(), remoteFile, remoteMachine, route, fingerprint)
+                    }
                     cleanup.registry?.takeUnless { it.passed }?.let {
                         registryPending++
                         if (registryPending == 1) echo("  ${entry.id}: first registry issue: ${it.detail}")
@@ -517,7 +519,11 @@ class QueueProcessor(
                         }
                         val cleanup = MoveCleanupJournal(queue.receiptDatabasePath).removeAndReconcile(
                             guard, localMachine.name.takeUnless { entry.noCatalog }, remoteMachine.name, entry.destinationPath, entry.id
-                        )
+                        ) {
+                            PostTransferVerifier.verifySingleFile(
+                                srcFile, entry.destinationPath, remoteMachine, route, guard.fingerprint
+                            )
+                        }
                         cleanup.registry?.takeUnless { it.passed }?.let { echo("  ${entry.id}: registry pending: ${it.detail}") }
                         if (!cleanup.removal.passed) {
                             echo("  ${entry.id}: ${cleanup.removal.detail}")
@@ -727,7 +733,11 @@ class QueueProcessor(
                     if (verified) {
                         val cleanup = MoveCleanupJournal(queue.receiptDatabasePath).removeAndReconcile(
                             guard, localMachine.name.takeUnless { entry.noCatalog }, remoteMachine.name, entry.destinationPath, entry.id
-                        )
+                        ) {
+                            PostTransferVerifier.verifySingleFile(
+                                srcFile, entry.destinationPath, remoteMachine, route, guard.fingerprint
+                            )
+                        }
                         cleanup.registry?.takeUnless { it.passed }?.let { echo("  ${entry.id}: registry pending: ${it.detail}") }
                         if (!cleanup.removal.passed) {
                             echo("  ${entry.id}: ${cleanup.removal.detail}")
