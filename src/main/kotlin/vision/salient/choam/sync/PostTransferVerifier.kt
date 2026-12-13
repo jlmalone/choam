@@ -156,23 +156,21 @@ object PostTransferVerifier {
         val relativePaths = allFiles.map { it.relativeTo(sourceDir).path }
 
         // Batch SSH: get size + SHA-256 for each remote file
-        // Output format: relativePath|size|sha256
+        // Output uses a batch-local index so file names never enter the response grammar.
         val remoteData = mutableMapOf<String, Pair<Long, String?>>() // relPath -> (size, hash?)
         for (batch in relativePaths.chunked(200)) {
             val script = buildString {
-                for (relPath in batch) {
+                for ((index, relPath) in batch.withIndex()) {
                     val remoteFull = "$remoteBase/$relPath"
                     val escaped = remoteFull.replace("'", "'\\''")
                     appendLine("""
-                        SIZE=${'$'}(stat -f '%z' '$escaped' 2>/dev/null || stat -c '%s' '$escaped' 2>/dev/null)
-                        if [ -n "${'$'}SIZE" ]; then
-                            HASH=${'$'}(shasum -a 256 '$escaped' 2>/dev/null | cut -d' ' -f1)
-                            if [ -z "${'$'}HASH" ]; then
-                                HASH=${'$'}(sha256sum '$escaped' 2>/dev/null | cut -d' ' -f1)
-                            fi
-                            echo "$relPath|${'$'}SIZE|${'$'}HASH"
+                        if [ -f '$escaped' ] && [ ! -L '$escaped' ] &&
+                           SIZE=${'$'}(stat -f '%z' '$escaped' 2>/dev/null || stat -c '%s' '$escaped' 2>/dev/null) &&
+                           { HASH=${'$'}(shasum -a 256 < '$escaped' 2>/dev/null) ||
+                             HASH=${'$'}(sha256sum < '$escaped' 2>/dev/null); }; then
+                            printf '%s|%s|%s\n' '$index' "${'$'}SIZE" "${'$'}{HASH%% *}"
                         else
-                            echo "$relPath|MISSING|NONE"
+                            printf '%s|MISSING|NONE\n' '$index'
                         fi
                     """.trimIndent())
                 }
@@ -203,19 +201,28 @@ object PostTransferVerifier {
                     continue
                 }
 
-                for (line in output.lines()) {
-                    val parts = line.trim().split("|", limit = 3)
-                    if (parts.size >= 3) {
-                        val relPath = parts[0]
-                        val size = parts[1].toLongOrNull()
-                        val hash = parts[2].takeIf {
-                            it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' }
-                        }
-                        if (size != null) {
-                            remoteData[relPath] = size to hash
-                        }
+                val lines = output.lineSequence().filter { it.isNotBlank() }.toList()
+                if (lines.size != batch.size) continue
+                val verifiedBatch = mutableMapOf<String, Pair<Long, String?>>()
+                var complete = true
+                for ((index, line) in lines.withIndex()) {
+                    val parts = line.split("|")
+                    if (parts.size != 3 || parts[0] != index.toString()) {
+                        complete = false
+                        break
                     }
+                    if (parts[1] == "MISSING" && parts[2] == "NONE") continue
+                    val size = parts[1].toLongOrNull()
+                    val hash = parts[2].takeIf {
+                        it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' }
+                    }
+                    if (size == null || size < 0 || hash == null) {
+                        complete = false
+                        break
+                    }
+                    verifiedBatch[batch[index]] = size to hash
                 }
+                if (complete) remoteData.putAll(verifiedBatch)
             } catch (e: Exception) {
                 logger.warn { "Directory verification batch SSH failed: ${e.message}" }
             }
