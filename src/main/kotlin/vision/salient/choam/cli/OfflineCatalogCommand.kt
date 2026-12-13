@@ -12,7 +12,8 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import org.sqlite.ProgressHandler
 import vision.salient.sietch.core.ObservationSummary
-import vision.salient.sietch.core.readPublishedObservationFreshness
+import vision.salient.sietch.core.PublishedObservationValidation
+import vision.salient.sietch.core.readPublishedObservationValidation
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -39,6 +40,7 @@ private const val MAX_SCAN_RECEIPT_BYTES = 1024
 @Serializable
 private data class CatalogScanReceipt(
     val origin: String, val root: String, val revision: Long, val digest: String, val observedAt: String, val validatedAt: String,
+    val snapshotKind: String? = null,
 )
 
 @Serializable
@@ -121,13 +123,13 @@ private class PublishCatalog : CliktCommand(name = "publish") {
         openCatalogObservation(observationPath).use { local ->
             val summary = ObservationSummary(local.originId, local.rootId, local.revision, local.observedAt, local.count)
             publish(local, scope, observationPath, observationIdentity,
-                if (withdraw) null else readPublishedObservationFreshness(observationPath, summary))
+                if (withdraw) null else readPublishedObservationValidation(observationPath, summary))
         }
     }
 
     private fun publish(
         local: CatalogObservation, scope: SharedEnrollment, observationPath: Path,
-        observationIdentity: String?, validatedAt: Instant?,
+        observationIdentity: String?, validation: PublishedObservationValidation?,
     ) {
         require(local.originId == scope.originId && local.rootId == scope.rootId)
         val directory = Path.of(System.getProperty("user.home"), ".sietch", "shared")
@@ -139,8 +141,11 @@ private class PublishCatalog : CliktCommand(name = "publish") {
             writePublication(localReceipt, Json.encodeToString(LocalCatalogPublication.serializer(), LocalCatalogPublication(observationIdentity, digest)))
         }
         fun publishFreshness(digest: String) {
-            if (validatedAt == null) return
-            val receipt = CatalogScanReceipt(local.originId, local.rootId, local.revision, digest, local.observedAt, validatedAt.toString())
+            val validatedAt = validation?.validatedAt ?: return
+            val receipt = CatalogScanReceipt(
+                local.originId, local.rootId, local.revision, digest, local.observedAt,
+                validatedAt.toString(), validation.snapshotKind?.name,
+            )
             recordCatalogFreshness(Path.of(index), receipt, validatedAt, peer = false)
             val scanPath = directory.resolve("${local.rootId}.scan")
             val content = Json.encodeToString(CatalogScanReceipt.serializer(), receipt)
@@ -342,7 +347,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
         applyResponse(localIndex, current, payload, bytes.size)
         if (separator in 1..MAX_SCAN_RECEIPT_BYTES) {
             val receipt = runCatching {
-                Json.decodeFromString<CatalogScanReceipt>(bytes.decodeToString(0, separator, throwOnInvalidSequence = true))
+                enrollmentJson.decodeFromString<CatalogScanReceipt>(bytes.decodeToString(0, separator, throwOnInvalidSequence = true))
             }.getOrNull()
             if (receipt != null && receipt.origin == expectedOrigin && receipt.root == expectedRoot &&
                 receipt.revision > 0 && receipt.digest.matches(sha256Pattern)
