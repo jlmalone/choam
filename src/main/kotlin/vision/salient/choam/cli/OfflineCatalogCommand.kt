@@ -58,6 +58,9 @@ private data class SharedCatalog(
 private data class SnapshotEnvelope(val format: Int, val digest: String, val payload: String)
 
 @Serializable
+private data class PendingCatalogActivation(val peer: String, val envelope: SnapshotEnvelope)
+
+@Serializable
 private data class CatalogPageRef(val digest: String, val bytes: Int, val entries: Int)
 
 @Serializable
@@ -310,6 +313,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
         checkUuid(expectedOrigin)
         checkUuid(expectedRoot)
         val localIndex = Path.of(index)
+        if (deadline != null && resumePreparedActivation(localIndex)) return
         val current = readCursor(localIndex, expectedOrigin, expectedRoot)
         val base = "\"\$HOME/.sietch/shared/$expectedRoot"
         val remote = if (current == null) {
@@ -373,7 +377,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
             require(current == null || !current.withdrawn && manifest.revision > current.revision) {
                 "Stale, conflicting, or withdrawn paged snapshot"
             }
-            pullPages(localIndex, manifest, envelope.digest, receivedBytes)
+            pullPages(localIndex, manifest, envelope, receivedBytes)
             return
         }
         val snapshot = decodeSnapshotEnvelope(envelope)
@@ -411,9 +415,51 @@ private class PullCatalog : CliktCommand(name = "pull") {
         return bytes
     }
 
-    private fun pullPages(indexPath: Path, manifest: PagedCatalog, manifestDigest: String, manifestBytes: Int) {
-        val absolute = indexPath.toAbsolutePath()
-        val stage = absolute.resolveSibling(".${absolute.fileName}.catalog-pages")
+    private fun pageStage(indexPath: Path): Path = indexPath.toAbsolutePath().let {
+        it.resolveSibling(".${it.fileName}.catalog-pages")
+    }
+
+    private fun resumePreparedActivation(indexPath: Path): Boolean {
+        val stage = pageStage(indexPath)
+        val marker = stage.resolve("$expectedRoot.ready.json")
+        if (!Files.isDirectory(stage, NOFOLLOW_LINKS) || !Files.isRegularFile(marker, NOFOLLOW_LINKS)) return false
+        java.nio.channels.FileChannel.open(stage.resolve("$expectedRoot.lock"),
+            java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE, NOFOLLOW_LINKS).use { channel ->
+            channel.lock().use {
+                if (!Files.isRegularFile(marker, NOFOLLOW_LINKS)) return false
+                val pending = runCatching { Json.decodeFromString<PendingCatalogActivation>(readBounded(marker)) }.getOrNull()
+                val envelope = pending?.envelope
+                val manifest = envelope?.takeIf { it.digest == digest(it.payload) }
+                    ?.let { runCatching { decodePagedCatalog(it) }.getOrNull() }
+                // Give a prepared revision one local-only retry. If it still cannot
+                // activate, the next pull must check for a newer peer manifest.
+                Files.deleteIfExists(marker)
+                if (pending == null || envelope == null || manifest == null) return false
+                val preparedIndex = stage.resolve("$expectedRoot.prepared.${envelope.digest}.db")
+                val current = readCursor(indexPath, expectedOrigin, expectedRoot)
+                if (pending.peer != peer || manifest.origin != expectedOrigin || manifest.root != expectedRoot ||
+                    !Files.isRegularFile(preparedIndex, NOFOLLOW_LINKS) ||
+                    current != null && (current.withdrawn || current.revision >= manifest.revision)
+                ) {
+                    return false
+                }
+                activatePrepared(indexPath, manifest, envelope.digest, preparedIndex, marker)
+                echo("Resumed local activation of catalog revision ${manifest.revision}")
+                return true
+            }
+        }
+    }
+
+    private fun activatePrepared(indexPath: Path, manifest: PagedCatalog, digest: String, preparedIndex: Path, marker: Path) {
+        activateSnapshot(indexPath, manifest.header(), digest,
+            expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size, deadline = deadline)
+        Files.deleteIfExists(marker)
+        Files.deleteIfExists(preparedIndex)
+    }
+
+    private fun pullPages(indexPath: Path, manifest: PagedCatalog, envelope: SnapshotEnvelope, manifestBytes: Int) {
+        val manifestDigest = envelope.digest
+        val stage = pageStage(indexPath)
         Files.createDirectories(stage)
         require(Files.isDirectory(stage, java.nio.file.LinkOption.NOFOLLOW_LINKS))
         Files.setPosixFilePermissions(stage, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
@@ -457,9 +503,9 @@ private class PullCatalog : CliktCommand(name = "pull") {
                         "Downloaded $available/${manifest.pages.size} pages, prepared $preparedPages, received $totalBytes bytes. Active revision preserved.",
                         statusCode = CATALOG_DEFERRED_STATUS)
                 }
-                activateSnapshot(indexPath, manifest.header(), manifestDigest,
-                    expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size, deadline = deadline)
-                Files.deleteIfExists(preparedIndex)
+                val marker = stage.resolve("$root.ready.json")
+                writePublication(marker, Json.encodeToString(PendingCatalogActivation.serializer(), PendingCatalogActivation(peer, envelope)))
+                activatePrepared(indexPath, manifest, manifestDigest, preparedIndex, marker)
                 echo("Local index at revision ${manifest.revision}, received $totalBytes bytes (paged snapshot)")
             }
         }
