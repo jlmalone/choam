@@ -19,11 +19,21 @@ jobs:
           path: choam
           fetch-depth: 0
 
-      - name: Checkout sietch (composite build dependency)
+      - name: Read the Sietch release revision
+        id: sietch
+        working-directory: choam
+        run: |
+          set -euo pipefail
+          revision=$(cat SIETCH_RELEASE_REVISION)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the pinned Sietch dependency
         uses: actions/checkout@v6
         with:
           repository: jlmalone/sietch
           path: sietch
+          ref: ${{ steps.sietch.outputs.revision }}
 
       - name: Set up JDK 21
         uses: actions/setup-java@v5
@@ -50,11 +60,21 @@ jobs:
 
       - name: Run tests
         working-directory: choam
-        run: ./gradlew test
+        run: ./gradlew -PreleaseArtifact=true test
 
       - name: Build distribution
         working-directory: choam
-        run: ./gradlew distZip
+        run: ./gradlew -PreleaseArtifact=true distZip
+
+      - name: Check packaged Sietch revision
+        working-directory: choam
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.VERSION }}
+          SIETCH_REVISION: ${{ steps.sietch.outputs.revision }}
+        run: |
+          set -euo pipefail
+          prefix="choam-${RELEASE_VERSION}"
+          [[ "$(unzip -p "build/distributions/${prefix}.zip" "${prefix}/SIETCH_RELEASE_REVISION")" == "$SIETCH_REVISION" ]]
 
       - name: Compute SHA256 of release zip
         id: sha

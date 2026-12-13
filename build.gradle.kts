@@ -59,6 +59,16 @@ application {
     applicationDefaultJvmArgs = listOf("-Xmx2g")
 }
 
+if (providers.gradleProperty("releaseArtifact").orNull == "true") {
+    distributions {
+        main {
+            contents {
+                from("SIETCH_RELEASE_REVISION")
+            }
+        }
+    }
+}
+
 tasks.test {
     useJUnitPlatform()
     maxHeapSize = "2g"
