@@ -50,8 +50,7 @@ jobs:
           BASE=${GITHUB_REF_NAME#v}
           VERSION=$(tr -d '[:space:]' < VERSION)
           VERSION_BASE=${VERSION%.*}
-          BUILD=${VERSION##*.}
-          if [[ "$VERSION_BASE" != "$BASE" || ! "$BUILD" =~ ^[0-9]+$ ]]; then
+          if [[ "$VERSION_BASE" != "$BASE" || ! "$VERSION" =~ ^[0-9]{1,9}(\.[0-9]{1,9}){3}$ ]]; then
             echo "VERSION must use tag base ${BASE} followed by a monotonic build number" >&2
             exit 1
           fi
@@ -156,6 +155,15 @@ jobs:
           git clone https://x-access-token:${GH_TOKEN}@github.com/jlmalone/homebrew-tap.git /tmp/homebrew-tap
           cd /tmp/homebrew-tap
 
+          current_url=$(sed -n 's/^[[:space:]]*url "\([^"]*\)"[[:space:]]*$/\1/p' Formula/choam.rb)
+          current_sha=$(sed -n 's/^[[:space:]]*sha256 "\([0-9a-f]*\)"[[:space:]]*$/\1/p' Formula/choam.rb)
+          jq -e --arg url "$current_url" --arg sha "$current_sha" '
+            .components.choam | .artifactUrl == $url and .artifactSha256 == $sha
+          ' darkmesh-release-manifest.json >/dev/null || {
+            echo "Current CHOAM formula and release manifest disagree." >&2
+            exit 1
+          }
+
           cat > Formula/choam.rb << EOF
           class Choam < Formula
             desc "Cross-machine file synchronization for large media repositories"
@@ -192,14 +200,27 @@ jobs:
             --argjson bytes "$BYTES" --arg tap "$tap_commit" --arg sietch "$SIETCH_REVISION" \
             --arg jar_digest "$SIETCH_JAR_DIGEST" --arg jar_version "$SIETCH_JAR_VERSION" \
             --slurpfile capabilities "$CAPABILITIES" '
+              def version_parts:
+                if type == "string" and test("^[0-9]{1,9}(\\.[0-9]{1,9}){3}$") then split(".") | map(tonumber)
+                else error("Invalid CHOAM release version")
+                end;
+
               if .schema != 1 or .components.choam.package != "Formula/choam.rb" then
                 error("Unsupported Darkmesh release manifest")
               else
                 .components.choam |= (
-                  if .version != $version then
-                    .previousPackage = ((del(.package, .previousPackage, .previousCompatible)) + {tapCommit: $tap})
-                    | .previousCompatible = null
-                  else . end
+                  (.version | version_parts) as $current
+                  | ($version | version_parts) as $incoming
+                  | if $incoming < $current then
+                      error("An older CHOAM release cannot replace the current tap pin")
+                    elif $incoming == $current then
+                      if .version == $version and .artifactSha256 == $digest and .sourceCommit == $source then .
+                      else error("CHOAM release version already pins a different identity")
+                      end
+                    else
+                      .previousPackage = ((del(.package, .previousPackage, .previousCompatible)) + {tapCommit: $tap})
+                      | .previousCompatible = null
+                    end
                   | .version = $version | .sourceCommit = $source | .artifactUrl = $url
                   | .artifactBytes = $bytes | .artifactSha256 = $digest
                   | .embeddedSietchCommit = $sietch
