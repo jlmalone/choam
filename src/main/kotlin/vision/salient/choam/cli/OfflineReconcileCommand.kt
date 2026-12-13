@@ -32,11 +32,13 @@ internal class OfflineReconcileCommand : CliktCommand(
     private data class Finding(
         val attemptId: String, val path: String, val cleanupOutcome: String,
         val catalogEvidence: String,
+        val queueEntryId: String?, val verificationRecordedAt: String,
+        val cleanupRecordedAt: String?, val registryReconciledAt: String?,
     )
 
     @Serializable
     private data class Report(
-        val schema: Int = 1, val origin: String, val root: String,
+        val schema: Int = 2, val origin: String, val root: String,
         val catalogRevision: Long?, val catalogObservedAt: String?,
         val scanned: Int, val cursor: Long, val more: Boolean, val findings: List<Finding>,
     )
@@ -44,6 +46,7 @@ internal class OfflineReconcileCommand : CliktCommand(
     private data class Row(
         val number: Long, val id: String, val machine: String, val destination: String,
         val sha256: String, val size: Long, val outcome: String?, val finishedAt: String?,
+        val queueEntryId: String?, val authorizedAt: String, val registryReconciledAt: String?,
     )
 
     private data class CatalogRoot(val revision: Long, val observedAt: String, val withdrawn: Boolean)
@@ -61,13 +64,17 @@ internal class OfflineReconcileCommand : CliktCommand(
             openReadOnly(Path.of(index)).use { db ->
                 db.autoCommit = false
                 val catalog = readRoot(db)
+                val now = Instant.now()
                 val findings = rows.take(limit).mapNotNull { row ->
                     if (row.machine != machine) return@mapNotNull null
                     val destination = runCatching { Path.of(row.destination) }.getOrNull()
                     val position = destination?.takeIf { it.isAbsolute && it.normalize() == it && it.startsWith(scope) && it != scope }
                         ?.let(scope::relativize) ?: return@mapNotNull null
                     val relative = position.joinToString("/")
-                    Finding(row.id, relative, row.outcome ?: "PENDING", compare(db, catalog, row, relative))
+                    Finding(
+                        row.id, relative, row.outcome ?: "PENDING", compare(db, catalog, row, relative, now),
+                        row.queueEntryId, row.authorizedAt, row.finishedAt, row.registryReconciledAt,
+                    )
                 }
                 echo(Json.encodeToString(Report.serializer(), Report(
                     origin = origin, root = root,
@@ -96,9 +103,18 @@ internal class OfflineReconcileCommand : CliktCommand(
     }
 
     private fun readRows(path: Path): List<Row> = openReadOnly(path).use { db ->
+        val registryEvidence = db.createStatement().use { statement ->
+            statement.executeQuery("PRAGMA table_info(move_cleanup_attempts)").use { columns ->
+                var present = false
+                while (columns.next()) {
+                    if (columns.getString("name") == "registry_reconciled_at") present = true
+                }
+                if (present) "registry_reconciled_at" else "NULL"
+            }
+        }
         db.prepareStatement("""
             SELECT rowid, attempt_id, destination_machine, destination_path, source_sha256, source_size,
-                   outcome, finished_at
+                   outcome, finished_at, queue_entry_id, authorized_at, $registryEvidence
             FROM move_cleanup_attempts WHERE rowid > ? ORDER BY rowid LIMIT ?
         """.trimIndent()).use { statement ->
             statement.setLong(1, after)
@@ -108,6 +124,7 @@ internal class OfflineReconcileCommand : CliktCommand(
                     while (rows.next()) add(Row(
                         rows.getLong(1), rows.getString(2), rows.getString(3), rows.getString(4),
                         rows.getString(5), rows.getLong(6), rows.getString(7), rows.getString(8),
+                        rows.getString(9), rows.getString(10), rows.getString(11),
                     ))
                 }
             }
@@ -123,14 +140,15 @@ internal class OfflineReconcileCommand : CliktCommand(
             }
         }
 
-    private fun compare(db: Connection, catalog: CatalogRoot?, row: Row, relative: String): String {
+    private fun compare(db: Connection, catalog: CatalogRoot?, row: Row, relative: String, now: Instant): String {
         if (catalog == null) return "CATALOG_ROOT_UNKNOWN"
         if (catalog.withdrawn) return "CATALOG_ROOT_WITHDRAWN"
-        if (row.outcome !in setOf("REMOVAL_CONFIRMED", "ABSENCE_RECONCILED")) return "CLEANUP_UNCONFIRMED"
-        val finished = row.finishedAt?.let { runCatching { Instant.parse(it) }.getOrNull() }
+        val verified = runCatching { Instant.parse(row.authorizedAt) }.getOrNull()
         val observed = runCatching { Instant.parse(catalog.observedAt) }.getOrNull()
-        if (finished == null || observed == null) return "OBSERVATION_ORDER_UNKNOWN"
-        if (observed < finished) return "CATALOG_PRECEDES_CLEANUP"
+        if (verified == null || observed == null || verified > now || observed > now || observed == verified) {
+            return "OBSERVATION_ORDER_UNKNOWN"
+        }
+        if (observed < verified) return "CATALOG_PRECEDES_VERIFICATION_RECORD"
         return db.prepareStatement("SELECT sha256, size FROM offline_locations WHERE origin=? AND root=? AND path=?").use {
             it.setString(1, origin)
             it.setString(2, root)
