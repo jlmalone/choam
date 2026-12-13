@@ -232,12 +232,31 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 val envelope = payload?.let { encodeEnvelope(1, it) }
                 if (snapshot == null || payload == null || envelope == null || envelope.toByteArray().size > MAX_SNAPSHOT_BYTES) {
                     val paged = publishPages(directory, header, locations, count)
+                    val published = decodeEnvelope(paged)
+                    val manifest = decodePagedCatalog(published)
+                    val delta = previousPages?.let {
+                        createPagedDelta(directory, it, requireNotNull(publishedEnvelope).digest, manifest, published.digest)
+                    }
+                    val encodedDelta = delta?.let { encodeEnvelope(2, Json.encodeToString(CatalogDelta.serializer(), it)) }
+                    val incremental = delta?.takeIf { encodedDelta != null && encodedDelta.toByteArray().size <= 1024 * 1024 }
+                    if (incremental != null) {
+                        writePublication(directory.resolve("${header.root}.${incremental.baseRevision}.delta"), requireNotNull(encodedDelta))
+                    } else if (previous != null && revision - previous.revision == 1L) {
+                        Files.deleteIfExists(directory.resolve("${header.root}.${previous.revision}.delta"))
+                    }
                     writePublication(path, paged)
-                    val pagedDigest = decodeEnvelope(paged).digest
+                    val pagedDigest = published.digest
                     writePublication(directory.resolve("${header.root}.head"), "$revision $pagedDigest")
                     pruneDeltas(directory, header.root, revision)
-                    prunePublishedPages(directory, header.root, publishedEnvelope, decodeEnvelope(paged))
-                    activateSnapshot(Path.of(index), header, pagedDigest, locations, count)
+                    prunePublishedPages(directory, header.root, publishedEnvelope, published)
+                    val localIndex = Path.of(index)
+                    if (incremental != null && readCursor(localIndex, header.origin, header.root) ==
+                        CatalogCursor(incremental.baseRevision, incremental.baseDigest, false)
+                    ) {
+                        activateDelta(localIndex, incremental)
+                    } else {
+                        activateSnapshot(localIndex, header, pagedDigest, locations, count)
+                    }
                     rememberPublication(pagedDigest)
                     publishFreshness(pagedDigest)
                     echo("Published paged catalog revision $revision")
@@ -880,6 +899,33 @@ private fun createDelta(previous: SharedCatalog, next: SharedCatalog, snapshotDi
         before.keys.filter { it !in after }.sorted(),
         next.locations.filter { before[it.path] != it },
     )
+}
+
+private fun createPagedDelta(
+    directory: Path, previous: PagedCatalog, previousDigest: String, next: PagedCatalog, nextDigest: String,
+): CatalogDelta? {
+    if (next.revision - previous.revision != 1L) return null
+    val beforeDigests = previous.pages.map { it.digest }.toSet()
+    val afterDigests = next.pages.map { it.digest }.toSet()
+    val beforePages = previous.pages.filter { it.digest !in afterDigests }
+    val afterPages = next.pages.filter { it.digest !in beforeDigests }
+    if ((beforePages + afterPages).sumOf { it.bytes.toLong() } > MAX_SNAPSHOT_BYTES) return null
+    return try {
+        // Matching page digests establish the same ordered rows in both revisions.
+        // Changes can move between pages, so compare the differing pages by full path.
+        val before = pagedLocations(previous.copy(pages = beforePages), directory).associateBy(SharedLocation::path)
+        val after = pagedLocations(next.copy(pages = afterPages), directory).associateBy(SharedLocation::path)
+        CatalogDelta(
+            next.origin, next.root, previous.revision, previousDigest, next.revision, nextDigest,
+            next.observedAt, withdrawn = false,
+            removed = before.keys.filter { it !in after }.sorted(),
+            changed = after.values.filter { before[it.path] != it },
+        )
+    } catch (_: java.io.IOException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
 }
 
 private fun validate(catalog: SharedCatalog) {
