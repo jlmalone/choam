@@ -156,7 +156,8 @@ object SendPreflight {
 
         logger.info { "Pre-flight check: ${filePairs.size} file(s) on ${machine.name} (per-file fallback)" }
 
-        val perFileResult = runPerFileCheck(filePairs, machine, route, requireDigest = manifestPairs != null)
+        val perFileResult = if (manifestPairs != null) checkManifestFiles(manifestPairs, machine, route)
+            else runPerFileCheck(filePairs, machine, route)
         if (perFileResult == null) {
             // Fail closed: if per-file check failed (truncated SSH output, parse error),
             // we can't safely classify files. Treating this as FallThrough would let
@@ -165,6 +166,22 @@ object SendPreflight {
             return PreflightOutcome.UnsafeAbort("Pre-flight safety check failed: SSH output was truncated or unparseable. Cannot safely classify remote files.")
         }
         return PreflightOutcome.Resolved(perFileResult)
+    }
+
+    private fun checkManifestFiles(
+        manifest: List<Pair<File, String>>, machine: MachineProfile, route: NetworkRoute,
+    ): SendPreflightResult? {
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(SSH_PROBE_TIMEOUT_SEC)
+        val entries = ArrayList<SendManifestEntry>(manifest.size)
+        for (batch in manifest.asSequence().chunked(200)) {
+            val remaining = java.util.concurrent.TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime())
+            if (remaining <= 0) return null
+            val checked = runPerFileCheck(batch, machine, route, requireDigest = true, timeoutSeconds = remaining)
+                ?: return null
+            entries.addAll(checked.entries)
+        }
+        if (deadline - System.nanoTime() <= 0) return null
+        return SendPreflightResult(entries)
     }
 
     /**
@@ -457,7 +474,8 @@ object SendPreflight {
         filePairs: List<Pair<File, String>>,
         machine: MachineProfile,
         route: NetworkRoute,
-        requireDigest: Boolean = false
+        requireDigest: Boolean = false,
+        timeoutSeconds: Long = SSH_PROBE_TIMEOUT_SEC
     ): SendPreflightResult? {
         val user = machine.sshUser ?: return null
         val host = route.targetAddress
@@ -472,13 +490,14 @@ object SendPreflight {
                 "-o", "BatchMode=yes",
                 "-o", "ServerAliveInterval=15",
                 "-o", "ServerAliveCountMax=4",
+            ) + (if (requireDigest) listOf("-o", "StrictHostKeyChecking=yes") else emptyList()) + listOf(
                 "$user@$host",
                 niceRemote("bash -s")
             )
         )
 
         val res = try {
-            runBounded(cmd, stdin = script, timeoutSeconds = SSH_PROBE_TIMEOUT_SEC)
+            runBounded(cmd, stdin = script, timeoutSeconds = timeoutSeconds)
         } catch (e: Exception) {
             logger.error { "Per-file SSH check failed: ${e.message}" }
             return null
@@ -523,7 +542,9 @@ object SendPreflight {
             val isDb = DATABASE_EXTENSIONS.any { remotePath.lowercase().endsWith(it) }
 
             val responseLine = lines[idx]  // guaranteed non-null by truncation check above
-            val parts = responseLine.split("|")
+            val fields = responseLine.split("|")
+            if (requireDigest && (fields.size != 4 || fields[0] != idx.toString())) return null
+            val parts = if (requireDigest) fields.drop(1) else fields
             if (parts.size != 3) {
                 logger.error { "Per-file SSH check returned malformed line for $remotePath: $responseLine" }
                 return null
@@ -658,11 +679,24 @@ object SendPreflight {
      */
     private fun buildCheckScript(filePairs: List<Pair<File, String>>, requireDigest: Boolean): String {
         val sb = StringBuilder()
-        for ((localFile, remotePath) in filePairs) {
+        for ((ordinal, pair) in filePairs.withIndex()) {
+            val (localFile, remotePath) = pair
+            val prefix = if (requireDigest) "$ordinal|" else ""
             val expectedSize = localFile.length()
             val escapedPath = remotePath.replace("'", "'\\''")
             if (requireDigest) {
                 sb.appendLine("if [ -L '$escapedPath' ] || { [ -e '$escapedPath' ] && [ ! -f '$escapedPath' ]; }; then exit 1; fi")
+                sb.appendLine("""
+                    candidate='$escapedPath'
+                    case "${'$'}candidate" in /*) ;; *) exit 1 ;; esac
+                    parent="${'$'}{candidate%/*}"
+                    while [ -n "${'$'}parent" ]; do
+                        if [ -L "${'$'}parent" ] || { [ -e "${'$'}parent" ] && { [ ! -d "${'$'}parent" ] || [ ! -x "${'$'}parent" ]; }; }; then
+                            exit 1
+                        fi
+                        parent="${'$'}{parent%/*}"
+                    done
+                """.trimIndent())
             }
             sb.appendLine("""
                 if [ -e '$escapedPath' ]; then
@@ -676,12 +710,12 @@ object SendPreflight {
                         if [ -z "${'$'}HASH" ]; then
                             HASH="NONE"
                         fi
-                        echo "EXISTS|${'$'}SIZE|${'$'}HASH"
+                        echo "${prefix}EXISTS|${'$'}SIZE|${'$'}HASH"
                     else
-                        echo "EXISTS|${'$'}SIZE|NONE"
+                        echo "${prefix}EXISTS|${'$'}SIZE|NONE"
                     fi
                 else
-                    echo "MISSING|0|NONE"
+                    echo "${prefix}MISSING|0|NONE"
                 fi
             """.trimIndent())
         }
