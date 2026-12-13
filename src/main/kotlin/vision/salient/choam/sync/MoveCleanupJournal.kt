@@ -271,7 +271,7 @@ internal class MoveCleanupJournal(
                 }
             }
             if (Files.notExists(staged, NOFOLLOW_LINKS)) {
-                return if (recordedKey != null && regularFileKey(source) == recordedKey) {
+                return if (recordedKey == attempt.sourceFileKey && regularFileKey(source) == recordedKey) {
                     VerifyResult(true, "Staged source already restored")
                 } else VerifyResult(false, "No staged source could be confirmed")
             }
@@ -284,6 +284,9 @@ internal class MoveCleanupJournal(
             }
             val stagedKey = regularFileKey(staged)
                 ?: return VerifyResult(false, "The staged source lacks a regular-file identity")
+            if (stagedKey != attempt.sourceFileKey) {
+                return VerifyResult(false, "The staged file is not the authorized source inode. Both paths were preserved.")
+            }
             if (recordedKey != null && recordedKey != stagedKey) {
                 return VerifyResult(false, "The staged source differs from the recorded restoration")
             }
