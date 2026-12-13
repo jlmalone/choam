@@ -418,7 +418,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
                 for (page in manifest.pages) {
                     val name = pageName(root, page.digest)
                     val path = stage.resolve(name)
-                    // This only counts staged candidates. Activation rechecks every page digest.
+                    // This only counts downloaded candidates. Preparation verifies every page digest.
                     val alreadyStaged = Files.isRegularFile(path, NOFOLLOW_LINKS) &&
                         Files.size(path) == page.bytes.toLong()
                     if (alreadyStaged) {
@@ -433,16 +433,11 @@ private class PullCatalog : CliktCommand(name = "pull") {
                         available++
                     }
                 }
-                if (available != manifest.pages.size) {
-                    throw CliktError(
-                        "Staged $available/${manifest.pages.size} catalog pages, received $totalBytes bytes. Active revision preserved.",
-                        statusCode = CATALOG_DEFERRED_STATUS,
-                    )
-                }
                 val preparedIndex = stage.resolve("$root.prepared.db")
                 val preparedPages = prepareCatalogPages(preparedIndex, stage, manifest, manifestDigest)
                 if (preparedPages < manifest.pages.size) {
-                    throw CliktError("Prepared $preparedPages/${manifest.pages.size} catalog pages for activation.",
+                    throw CliktError(
+                        "Downloaded $available/${manifest.pages.size} pages, prepared $preparedPages, received $totalBytes bytes. Active revision preserved.",
                         statusCode = CATALOG_DEFERRED_STATUS)
                 }
                 activateSnapshot(indexPath, manifest.header(), manifestDigest,
@@ -487,8 +482,9 @@ private fun prepareCatalogPages(path: Path, directory: Path, manifest: PagedCata
             db.commit()
         }
         require(pages in 0..manifest.pages.size && (pages == 0) == (lastPath == null)) { "Invalid prepared catalog cursor" }
-        for (page in manifest.pages.drop(pages).take(MAX_PAGES_PREPARED_PER_PULL)) {
+        for (page in manifest.pages.asSequence().drop(pages).take(MAX_PAGES_PREPARED_PER_PULL)) {
             val cached = directory.resolve(pageName(manifest.root, page.digest))
+            if (Files.notExists(cached, NOFOLLOW_LINKS)) break
             val entries = readVerifiedPage(cached, page, discardInvalid = true)
             db.prepareStatement("INSERT INTO incoming_locations VALUES (?,?,?,?)").use { statement ->
                 for (entry in entries) {
