@@ -256,8 +256,10 @@ class QueueProcessor(
             return SingleResult.FAILED
         }
 
-        if (entry.mode == TransferMode.MOVE && !Files.isRegularFile(srcFile.toPath(), NOFOLLOW_LINKS)) {
-            val reason = "Queued MOVE requires a regular source file. Directory cleanup is paused pending per-file verification. Use COPY to retain the originals."
+        if (entry.mode == TransferMode.MOVE && !Files.isRegularFile(srcFile.toPath(), NOFOLLOW_LINKS) &&
+            !Files.isDirectory(srcFile.toPath(), NOFOLLOW_LINKS)
+        ) {
+            val reason = "Queued MOVE requires a regular file or directory source"
             echo("  ${entry.id}: $reason")
             failWithBackoff(entry, reason)
             return SingleResult.FAILED
@@ -284,7 +286,7 @@ class QueueProcessor(
         }
 
         // For SQLite MOVE: checkpoint WAL and verify quiescent before any transfer work
-        if (entry.mode == TransferMode.MOVE && SourceGuard.isSqlite(entry.sourcePath)) {
+        if (entry.mode == TransferMode.MOVE && srcFile.isFile && SourceGuard.isSqlite(entry.sourcePath)) {
             try {
                 guard.checkpointAndVerifyWal()
             } catch (e: SourceGuardException) {
@@ -310,10 +312,53 @@ class QueueProcessor(
         }
     }
 
-    /**
-     * Process a single entry with an active SourceGuard.
-     * Guard is acquired before this method and released in the caller's finally block.
-     */
+    private fun cleanupDirectoryMove(
+        entry: TransferQueueEntry,
+        source: File,
+        manifest: DirectoryMoveManifest,
+        remoteMachine: MachineProfile,
+        route: NetworkRoute
+    ): VerifyResult {
+        val destination = ManifestWriter.resolveRemoteDirPath(source, entry.destinationPath)
+        val result = PostTransferVerifier.verifyDirectory(manifest, destination, remoteMachine, route)
+        if (result.verified != manifest.files.size || result.failed.isNotEmpty()) {
+            return VerifyResult(false, "Directory MOVE could not verify every destination file. Source retained.")
+        }
+        return try {
+            val root = source.toPath().toRealPath()
+            val current = DirectoryMoveManifest.capture(source.toPath())
+            if (current.rootFileKey != manifest.rootFileKey || current.files != manifest.files) {
+                return VerifyResult(false, "Directory contents changed before cleanup. Source retained.")
+            }
+            val journal = MoveCleanupJournal(queue.receiptDatabasePath)
+            var removed = 0
+            for ((relative, fingerprint) in manifest.files) {
+                val file = root.resolve(relative)
+                if (file.toRealPath() != file) {
+                    return VerifyResult(false, "Directory MOVE cleanup stopped after $removed files: source path changed")
+                }
+                SourceGuard.acquire(file.toString(), TransferMode.MOVE, entry.id).use { fileGuard ->
+                    if (fileGuard.fingerprint != fingerprint) {
+                        return VerifyResult(false, "Directory MOVE cleanup stopped after $removed files: source identity changed")
+                    }
+                    val remoteFile = "$destination/$relative"
+                    if (!PostTransferVerifier.verifySingleFile(file.toFile(), remoteFile, remoteMachine, route, fingerprint)) {
+                        return VerifyResult(false, "Directory MOVE cleanup stopped after $removed files: destination evidence changed")
+                    }
+                    val cleanup = journal.remove(fileGuard, remoteMachine.name, remoteFile, entry.id)
+                    if (!cleanup.passed) {
+                        return VerifyResult(false, "Directory MOVE cleanup stopped after $removed files: ${cleanup.detail}")
+                    }
+                    removed++
+                }
+            }
+            VerifyResult(true, "Authorized directory files removed")
+        } catch (error: Exception) {
+            VerifyResult(false, "Directory MOVE cleanup requires reconciliation: ${error.message}")
+        }
+    }
+
+    /** Process a single entry with the caller's source guard held. */
     private fun processSingleGuarded(
         entry: TransferQueueEntry,
         localMachine: MachineProfile,
@@ -323,6 +368,22 @@ class QueueProcessor(
     ): SingleResult {
         val srcFile = File(entry.sourcePath)
         val effectiveBwLimit = bandwidthOverride ?: entry.bandwidthLimitKBps
+        val directoryMove = if (entry.mode == TransferMode.MOVE && srcFile.isDirectory) {
+            if (!entry.destinationPath.endsWith("/")) {
+                failWithBackoff(entry, "Directory MOVE requires an explicit destination parent ending in /")
+                return SingleResult.FAILED
+            }
+            try {
+                if (MoveCleanupJournal(queue.receiptDatabasePath).hasQueueCleanupAttempt(entry.id)) {
+                    failWithBackoff(entry, "Directory MOVE cleanup already began. Reconcile the recorded attempts before starting a new MOVE.")
+                    return SingleResult.FAILED
+                }
+                DirectoryMoveManifest.capture(srcFile.toPath())
+            } catch (error: Exception) {
+                failWithBackoff(entry, "Directory MOVE manifest or cleanup journal unavailable: ${error.message}")
+                return SingleResult.FAILED
+            }
+        } else null
 
         // This is the first point at which source ownership is guarded.  Admission failure is
         // receipt-only: transfer semantics, cancellation, and retry accounting stay legacy-owned.
@@ -376,7 +437,9 @@ class QueueProcessor(
                     }
                 }
 
-                if (preflight.identicalFiles.isNotEmpty() && preflight.newFiles.isEmpty() && preflight.conflictFiles.isEmpty()) {
+                if (directoryMove == null && preflight.identicalFiles.isNotEmpty() &&
+                    preflight.newFiles.isEmpty() && preflight.conflictFiles.isEmpty()
+                ) {
                     val metadataOnly = preflight.identicalFiles.filter { manifest ->
                         manifest.localChecksum == null || manifest.remoteChecksum == null ||
                             manifest.localChecksum != manifest.remoteChecksum ||
@@ -590,7 +653,14 @@ class QueueProcessor(
                 var moveVerificationFailed = false
                 var moveVerificationError: String? = null
 
-                if (entry.mode == TransferMode.MOVE) {
+                if (directoryMove != null) {
+                    val cleanup = cleanupDirectoryMove(entry, srcFile, directoryMove, remoteMachine, route)
+                    if (!cleanup.passed) {
+                        failWithBackoff(entry, cleanup.detail, bytes)
+                        return SingleResult.FAILED
+                    }
+                    echo("  ${entry.id}: moved ${directoryMove.files.size} verified files; source directories retained")
+                } else if (entry.mode == TransferMode.MOVE) {
                     // For SQLite MOVE: verify still quiescent (WAL/SHM/lsof)
                     if (SourceGuard.isSqlite(entry.sourcePath)) {
                         val quiescentCheck = guard.verifySqliteMoveQuiescent()

@@ -117,6 +117,15 @@ internal class MoveCleanupJournal(
         }
     }
 
+    fun hasQueueCleanupAttempt(queueEntryId: String): Boolean = connection().use { connection ->
+        connection.prepareStatement(
+            "SELECT 1 FROM move_cleanup_attempts WHERE queue_entry_id = ? LIMIT 1"
+        ).use { statement ->
+            statement.setString(1, queueEntryId)
+            statement.executeQuery().use { it.next() }
+        }
+    }
+
     /** The caller must supply a freshly verified destination for this guarded fingerprint. */
     fun remove(
         guard: SourceGuard,

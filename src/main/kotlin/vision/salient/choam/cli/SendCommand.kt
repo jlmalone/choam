@@ -165,8 +165,13 @@ class SendCommand : CliktCommand(
             else -> TransferPriority.NORMAL
         }
 
-        if (move && expandedSources.any { !Files.isRegularFile(Path.of(it), java.nio.file.LinkOption.NOFOLLOW_LINKS) }) {
-            echo("Error: MOVE requires regular source files. Use send without --move to retain the originals.", err = true)
+        if (move && expandedSources.any {
+                val path = Path.of(it)
+                !Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                    !(queue && destPath.endsWith("/") && Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            }
+        ) {
+            echo("Error: Directory MOVE requires --queue and a destination parent ending in /. MOVE rejects other non-regular sources.", err = true)
             exitProcess(1)
         }
 

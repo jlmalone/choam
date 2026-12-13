@@ -10,12 +10,14 @@ import java.nio.file.attribute.BasicFileAttributes
 
 /** Candidate source files captured together before destination verification. */
 internal class DirectoryMoveManifest private constructor(
+    val rootFileKey: Any,
     val files: Map<String, SourceFingerprint>
 ) {
     companion object {
         fun capture(source: Path): DirectoryMoveManifest {
             val root = Files.readAttributes(source, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-            if (!root.isDirectory || root.fileKey() == null) {
+            val rootKey = root.fileKey()
+            if (!root.isDirectory || rootKey == null) {
                 throw IOException("MOVE source must be an identifiable directory")
             }
             val filesystem = Files.getFileStore(source)
@@ -59,7 +61,7 @@ internal class DirectoryMoveManifest private constructor(
                 }
             }
             if (captured.isEmpty()) throw IOException("MOVE source has no eligible files to verify")
-            return DirectoryMoveManifest(captured.toMap())
+            return DirectoryMoveManifest(rootKey, captured.toMap())
         }
     }
 }
