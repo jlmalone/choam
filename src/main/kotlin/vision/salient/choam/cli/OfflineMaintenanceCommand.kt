@@ -122,6 +122,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         val total = localCount + config.peers.size
         val start = reserveNextStart(cursorPath, total)
         val continuationPath = cursorPath.resolveSibling("${cursorPath.fileName}.continuations")
+        val extendedPath = cursorPath.resolveSibling("${cursorPath.fileName}.extended-continuations")
         val publicationPath = cursorPath.resolveSibling("${cursorPath.fileName}.pending-publications")
         var pendingPublications = readEnrollments(publicationPath).intersect(config.enrollmentPaths.toSet())
         var continuations = if (config.continuationScanSeconds == null) emptySet() else {
@@ -132,8 +133,17 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 if (active != saved) writeMaintenanceState(continuationPath, Json.encodeToString(active))
             }
         }
+        var extendedCandidates = if (config.extendedContinuationSeconds == null) {
+            Files.deleteIfExists(extendedPath)
+            emptySet()
+        } else {
+            val saved = readEnrollments(extendedPath)
+            saved.intersect(continuations).also { active ->
+                if (active != saved) writeMaintenanceState(extendedPath, Json.encodeToString(active))
+            }
+        }
         val extended = config.extendedContinuationSeconds?.takeIf {
-            config.enrollmentPaths.getOrNull(start)?.let { it in continuations } == true
+            config.enrollmentPaths.getOrNull(start)?.let { it in extendedCandidates } == true
         }
         // Extended windows are for one local root. They do not increase the peer budget.
         val cycleItems = if (extended == null) total else 1
@@ -155,7 +165,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                 val enrollment = config.enrollmentPaths[position]
                 val continuing = config.continuationScanSeconds != null && enrollment in continuations
                 val scanStatus = if (enrollment in pendingPublications) 0 else {
-                    scanRoot(config, position, deadline, continuing, firstInCycle = offset == 0, extendedSeconds = extended) { finished ->
+                    scanRoot(config, position, deadline, continuing, firstInCycle = offset == 0, extendedSeconds = extended) { finished, usedContinuation ->
                         // Record the successful scan before clearing its continuation.
                         if (finished == 0) {
                             val updated = pendingPublications + enrollment
@@ -171,6 +181,17 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                             if (updated != continuations) {
                                 writeMaintenanceState(continuationPath, Json.encodeToString(updated))
                                 continuations = updated
+                            }
+                        }
+                        if (config.extendedContinuationSeconds != null) {
+                            val updated = when {
+                                finished == 0 -> extendedCandidates - enrollment
+                                finished == CATALOG_DEFERRED_STATUS && usedContinuation -> extendedCandidates + enrollment
+                                else -> extendedCandidates
+                            }
+                            if (updated != extendedCandidates) {
+                                writeMaintenanceState(extendedPath, Json.encodeToString(updated))
+                                extendedCandidates = updated
                             }
                         }
                     }
@@ -264,7 +285,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
 
     private fun scanRoot(
         config: MaintenanceConfiguration, position: Int, deadline: Long,
-        continuing: Boolean, firstInCycle: Boolean, extendedSeconds: Long?, scanFinished: (Int) -> Unit,
+        continuing: Boolean, firstInCycle: Boolean, extendedSeconds: Long?, scanFinished: (Int, Boolean) -> Unit,
     ): Int? {
         val enrollment = config.enrollmentPaths[position]
         val scanDeadline = deadline - TimeUnit.SECONDS.toNanos(config.publishSeconds)
@@ -287,7 +308,8 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             enrollment,
         )
         return stage("scan ${position + 1}", scan, scanSeconds + SCAN_EXIT_ALLOWANCE_SECONDS, scanDeadline,
-            onStoppedTimeout = { scanFinished(CATALOG_DEFERRED_STATUS) }, onExit = scanFinished)
+            onStoppedTimeout = { scanFinished(CATALOG_DEFERRED_STATUS, continuing) },
+            onExit = { scanFinished(it, continuing) })
     }
 
     private fun stage(
