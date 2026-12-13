@@ -18,6 +18,7 @@ import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.WRITE
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.LockSupport
 import kotlin.system.measureTimeMillis
 
 @Serializable
@@ -263,22 +264,24 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
     private fun stage(label: String, command: List<String>, seconds: Long, deadline: Long): Int? {
         var status: Int? = null
         val elapsed = measureTimeMillis {
-            val remaining = minOf(TimeUnit.SECONDS.toNanos(seconds), deadline - System.nanoTime())
-            if (remaining <= 0) return null
+            val start = System.nanoTime()
+            val stageDeadline = minOf(start + TimeUnit.SECONDS.toNanos(seconds), deadline - TimeUnit.SECONDS.toNanos(1))
+            if (stageDeadline <= start) return null
             runCatching {
                 val builder = ProcessBuilder(listOf("/usr/bin/nice", "-n", "19") + command).inheritIO()
                 if (completionReceipt) builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 val process = builder.start()
                 try {
+                    val remaining = (stageDeadline - System.nanoTime()).coerceAtLeast(0)
                     if (!process.waitFor(remaining, TimeUnit.NANOSECONDS)) {
-                        throw CliktError("$label timed out. Remaining maintenance stages were deferred.")
+                        val stopped = stopStage(process, deadline)
+                        val ownership = if (stopped) "Known local processes exited." else "Local process exit could not be confirmed."
+                        throw CliktError("$label timed out. $ownership Remaining maintenance stages were deferred.")
                     }
                     status = process.exitValue()
-                } finally {
-                    if (process.isAlive) {
-                        process.descendants().use { children -> children.forEach { it.destroyForcibly() } }
-                        process.destroyForcibly()
-                    }
+                } catch (failure: InterruptedException) {
+                    stopStage(process, deadline)
+                    throw failure
                 }
             }.onFailure {
                 if (it is CliktError) throw it
@@ -291,5 +294,18 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         }
         echo("$label elapsedMs=$elapsed exit=${status ?: "timeout-or-launch-failure"}", err = true)
         return status
+    }
+
+    private fun stopStage(process: Process, deadline: Long): Boolean {
+        val descendants = process.descendants().use { children -> children.toList() }
+        process.destroyForcibly()
+        descendants.forEach { it.destroyForcibly() }
+        val stopDeadline = minOf(deadline, System.nanoTime() + TimeUnit.SECONDS.toNanos(1))
+        while (process.isAlive || descendants.any(ProcessHandle::isAlive)) {
+            val remaining = stopDeadline - System.nanoTime()
+            if (remaining <= 0 || Thread.currentThread().isInterrupted) return false
+            LockSupport.parkNanos(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(20)))
+        }
+        return true
     }
 }
