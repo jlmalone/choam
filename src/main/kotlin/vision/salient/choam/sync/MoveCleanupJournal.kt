@@ -5,7 +5,10 @@ import vision.salient.choam.config.MachineProfile
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.SecureDirectoryStream
+import java.nio.file.attribute.BasicFileAttributeView
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import java.sql.Connection
@@ -539,10 +542,39 @@ internal fun moveCleanupSourceAbsent(
     source: Path, attemptId: String, sourceParentKey: String?, stageParentKey: String?,
 ): Boolean {
     val staged = moveCleanupStage(source, attemptId)
-    return sourceParentKey != null && Files.notExists(source, NOFOLLOW_LINKS) &&
-        Files.notExists(staged, NOFOLLOW_LINKS) && moveSourceParentKey(source) == sourceParentKey &&
-        (Files.notExists(staged.parent, NOFOLLOW_LINKS) ||
-            stageParentKey != null && moveSourceParentKey(staged) == stageParentKey)
+    return moveCleanupPathsAbsent(source, staged, sourceParentKey, stageParentKey)
+}
+
+internal fun moveCleanupPathsAbsent(source: Path, staged: Path, sourceParentKey: String?, stageParentKey: String?): Boolean {
+    if (sourceParentKey == null || staged.parent.parent != source.parent ||
+        moveSourceParentKey(source) != sourceParentKey) return false
+    fun SecureDirectoryStream<Path>.key(): String? =
+        getFileAttributeView(BasicFileAttributeView::class.java).readAttributes().fileKey()?.toString()
+
+    fun SecureDirectoryStream<Path>.absent(name: Path): Boolean = try {
+        getFileAttributeView(name, BasicFileAttributeView::class.java, NOFOLLOW_LINKS).readAttributes()
+        false
+    } catch (_: NoSuchFileException) {
+        true
+    }
+
+    return runCatching {
+        Files.newDirectoryStream(source.parent).use { stream ->
+            val original = stream as? SecureDirectoryStream<Path> ?: return false
+            if (original.key() != sourceParentKey || !original.absent(source.fileName)) return false
+            val stageName = staged.parent.fileName
+            val stageAbsent = if (original.absent(stageName)) {
+                original.absent(source.fileName) && original.absent(stageName)
+            } else {
+                if (stageParentKey == null) return false
+                original.newDirectoryStream(stageName, NOFOLLOW_LINKS).use { stage ->
+                    stage.key() == stageParentKey && original.absent(source.fileName) &&
+                        stage.absent(staged.fileName) && moveSourceParentKey(staged) == stageParentKey
+                }
+            }
+            stageAbsent && moveSourceParentKey(source) == sourceParentKey
+        }
+    }.getOrDefault(false)
 }
 
 internal fun moveSourceParentKey(source: Path): String? {
