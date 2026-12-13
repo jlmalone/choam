@@ -839,6 +839,20 @@ private fun legacyCatalog(header: SharedCatalog, locations: Sequence<SharedLocat
 private fun publishPages(
     directory: Path, snapshot: SharedCatalog, locations: Sequence<SharedLocation>, count: Int,
 ): String {
+    val manifest = try {
+        packCatalogPages(directory, snapshot, locations, count, stableBoundaries = true)
+    } catch (_: CatalogPageBudgetExceeded) {
+        // Preserve the capacity of the fixed-boundary layout for dense catalogs.
+        packCatalogPages(directory, snapshot, locations, count, stableBoundaries = false)
+    }
+    return encodeEnvelope(PAGED_CATALOG_FORMAT, Json.encodeToString(PagedCatalog.serializer(), manifest))
+}
+
+private class CatalogPageBudgetExceeded : IllegalArgumentException("Catalog exceeds the paged publication budget")
+
+private fun packCatalogPages(
+    directory: Path, snapshot: SharedCatalog, locations: Sequence<SharedLocation>, count: Int, stableBoundaries: Boolean,
+): PagedCatalog {
     val pages = mutableListOf<CatalogPageRef>()
     var bytes = 0L
     fun addPage(entries: List<SharedLocation>) {
@@ -846,7 +860,7 @@ private fun publishPages(
         val size = payload.toByteArray().size
         if (size <= MAX_CATALOG_PAGE_BYTES) {
             bytes += size
-            require(pages.size < MAX_CATALOG_PAGES && bytes <= MAX_PAGED_CATALOG_BYTES)
+            if (pages.size >= MAX_CATALOG_PAGES || bytes > MAX_PAGED_CATALOG_BYTES) throw CatalogPageBudgetExceeded()
             val page = CatalogPageRef(digest(payload), size, entries.size)
             val path = directory.resolve(pageName(snapshot.root, page.digest))
             if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
@@ -860,13 +874,31 @@ private fun publishPages(
             addPage(entries.subList(midpoint, entries.size))
         }
     }
-    locations.chunked(512).forEach(::addPage)
+    if (stableBoundaries) {
+        // An insertion can shift a fixed-size page boundary for the entire
+        // remainder of the catalog. Anchor boundaries to paths so they can
+        // align again once both revisions encounter an eligible boundary.
+        val minimum = maxOf(256, (count.toLong() + MAX_CATALOG_PAGES - 1) / MAX_CATALOG_PAGES).toInt()
+        val pending = ArrayList<SharedLocation>(512)
+        for (location in locations) {
+            pending.add(location)
+            val hash = location.path.hashCode()
+            val anchorsPage = ((hash xor (hash ushr 16)) and 127) == 0
+            if (pending.size == 512 || pending.size >= minimum && anchorsPage) {
+                addPage(pending)
+                pending.clear()
+            }
+        }
+        if (pending.isNotEmpty()) addPage(pending)
+    } else {
+        locations.chunked(512).forEach(::addPage)
+    }
     val manifest = PagedCatalog(
         snapshot.origin, snapshot.root, snapshot.revision, snapshot.observedAt,
         count, pages,
     )
     validatePagedCatalog(manifest)
-    return encodeEnvelope(PAGED_CATALOG_FORMAT, Json.encodeToString(PagedCatalog.serializer(), manifest))
+    return manifest
 }
 
 private fun writePublication(target: Path, contents: String) {
