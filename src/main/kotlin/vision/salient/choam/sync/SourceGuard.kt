@@ -8,7 +8,9 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.OpenOption
 import java.nio.file.Path
+import java.nio.file.SecureDirectoryStream
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.attribute.BasicFileAttributeView
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
@@ -378,7 +380,20 @@ class SourceGuard private constructor(
                 !Files.notExists(path, NOFOLLOW_LINKS) || moveIdentity(staged) != actual.copy(sha256 = null)) {
                 return VerifyResult(false, "Source or staged file changed. Retained at $staged")
             }
-            Files.delete(staged)
+            Files.newDirectoryStream(staged.parent).use { stream ->
+                val directory = stream as? SecureDirectoryStream<Path>
+                    ?: return VerifyResult(false, "The filesystem provider cannot safely unlink through an open directory. Retained at $staged")
+                val heldParent = directory.getFileAttributeView(BasicFileAttributeView::class.java).readAttributes()
+                val entry = directory.getFileAttributeView(
+                    staged.fileName, BasicFileAttributeView::class.java, NOFOLLOW_LINKS,
+                ).readAttributes()
+                if (heldParent.fileKey()?.toString() != stageParentKey || !entry.isRegularFile ||
+                    entry.fileKey() != actual.fileKey || entry.size() != actual.size ||
+                    entry.lastModifiedTime().toInstant() != actual.mtime ||
+                    moveSourceParentKey(staged) != stageParentKey || moveIdentity(staged) != actual.copy(sha256 = null)
+                ) return VerifyResult(false, "The open staging directory or its file changed. Retained at $staged")
+                directory.deleteFile(staged.fileName)
+            }
             if (Files.notExists(path, NOFOLLOW_LINKS) && Files.notExists(staged, NOFOLLOW_LINKS) &&
                 moveSourceParentKey(path) == parentKey && moveSourceParentKey(staged) == stageParentKey
             ) {
