@@ -48,23 +48,28 @@ internal object RepositoryMovePlan {
         val destinationVerifiedAt: String,
         val allocationObservedAt: String?,
         val networkRoute: String,
+        val destinationDeviceEvidence: String,
+        val filesWithVerifiedIndependentDestination: Int?,
+        val minimumVerifiedIndependentCopiesPerFile: Int?,
         val catalogCopies: MovePlanCatalog.CopyEvidence?,
     )
 
     fun create(
         source: Path, destination: Path, local: MachineProfile, remote: MachineProfile, exclusions: List<String>,
-        catalogConfig: String?,
+        catalogConfig: String?, deviceBinding: MovePlanDeviceMap.Binding? = null,
     ): String {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(300)
         val catalog = catalogConfig?.let { MovePlanCatalog.read(Path.of(it)) }
-        return Json.encodeToString(Plan.serializer(), inspect(source, destination, local, remote, exclusions, deadline, catalog))
+        return Json.encodeToString(Plan.serializer(), inspect(source, destination, local, remote, exclusions, deadline, catalog, deviceBinding))
     }
 
     fun inspect(
         source: Path, destination: Path, local: MachineProfile, remote: MachineProfile, exclusions: List<String>,
-        deadline: Long, catalog: MovePlanCatalog? = null,
+        deadline: Long, catalog: MovePlanCatalog? = null, deviceBinding: MovePlanDeviceMap.Binding? = null,
     ): Plan {
         val sourceObservedAt = Instant.now()
+        deviceBinding?.requireSource(source)
+        val destinationScope = deviceBinding?.remoteScope(destination)
         val manifest = try {
             DirectoryMoveManifest.capture(source, exclusions, maxEntries = 100_000) {
                 if (deadline - System.nanoTime() <= 0) throw IOException("MOVE plan time budget exhausted")
@@ -78,6 +83,7 @@ internal object RepositoryMovePlan {
         if (manifestTimeout < 1) throw CliktError("MOVE plan time budget exhausted")
         val checked = SendPreflight.checkRemoteFiles(
             listOf(source.toString()), destination.toString(), remote, route, pairs, manifestTimeoutSeconds = manifestTimeout,
+            destinationDeviceScope = destinationScope,
         ) as? PreflightOutcome.Resolved ?: throw CliktError("Could not establish destination evidence for the MOVE plan")
         val destinationVerifiedAt = Instant.now()
         val byDestination = checked.result.entries.associateBy { it.remotePath }
@@ -152,8 +158,10 @@ internal object RepositoryMovePlan {
         val allocation = readAllocatedBytes(representatives, reclaimableCandidates, deadline)
         val allocationObservedAt = allocation?.let { Instant.now().toString() }
         val catalogCopies = catalog?.inspect(manifest.files.values, deadline)
+        deviceBinding?.requireSource(source)
+        val independentDestination = deviceBinding?.let { it.source.physicalDevice != it.destination.physicalDevice }
         return Plan(
-            schema = 4,
+            schema = 5,
             eligibleFiles = manifest.files.size, eligibleLogicalBytes = logicalBytes,
             excludedEntries = manifest.excludedEntries, excludedPathExamples = manifest.excludedPathExamples,
             verifiedDestinationBytes = alreadyVerified, missingDestinationBytes = missingBytes,
@@ -171,6 +179,15 @@ internal object RepositoryMovePlan {
             destinationVerifiedAt = destinationVerifiedAt.toString(),
             allocationObservedAt = allocationObservedAt,
             networkRoute = route.mode.name,
+            destinationDeviceEvidence = when (independentDestination) {
+                true -> "BOUND_TO_DIFFERENT_MAPPED_PHYSICAL_DEVICE"
+                false -> "BOUND_TO_SAME_MAPPED_PHYSICAL_DEVICE"
+                null -> "PHYSICAL_DEVICE_UNVERIFIED"
+            },
+            filesWithVerifiedIndependentDestination = independentDestination?.let { if (it) verifiedFiles else 0 },
+            minimumVerifiedIndependentCopiesPerFile = independentDestination?.let {
+                if (it && verifiedFiles == manifest.files.size) 1 else 0
+            },
             catalogCopies = catalogCopies,
         )
     }

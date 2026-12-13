@@ -98,10 +98,28 @@ retained hard links or unknown link counts. Snapshots and shared extents can
 reduce the space actually freed. Candidate byte counts are per repository
 and must not be added across overlapping proposals.
 
-The schema 4 MOVE report includes observation times, route, excluded entry
+The MOVE report includes observation times, route, excluded entry
 counts and examples. An excluded subtree counts as one entry. A failed source
 or destination check returns a reason in its proposal. The ranked report never
 queues a transfer or authorizes cleanup.
+
+Both planning commands accept `--plan-devices <private-mapping.json>`. Schema 5
+MOVE output reports an independently verified destination only when the
+captured source and freshly verified destination are bound to different
+operator-assigned physical device UUIDs. The mapping JSON has `schema: 1`
+and a `repositories` object keyed by repository name. Each value has
+`destinationMachine` (the enrolled Darkmesh UUID) plus `source` and
+`destination` objects with `path` (canonical mounted root), `device` and
+`inode` (decimal strings from that root), and `physicalDevice` (UUID).
+Give volumes on the same physical device the same UUID.
+
+The source validates its local root and the destination checks its enrolled
+machine and root over trusted SSH. Matching destination files must be on
+the mapped filesystem before and after hashing. Missing mappings leave
+physical independence unknown. The count covers only the checked destination,
+so a zero lower bound does not establish that other copies are absent.
+Ranked plans prioritize proposals with verified copies on a mapped independent
+device. The plan provides no authority to remove data.
 
 Registry reconciliation can prove a `sha256:<digest>` location and the
 canonical base32 raw CIDv1 derived from the same full-file SHA-256.

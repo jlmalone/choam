@@ -74,6 +74,9 @@ data class SendPreflightResult(
  * NEW / IDENTICAL / CONFLICT so the caller can refuse overwrites by default.
  */
 object SendPreflight {
+    data class DestinationDeviceScope(
+        val machineId: String, val root: String, val rootDevice: String, val rootInode: String,
+    )
 
     /**
      * Check remote files for conflicts before sending.
@@ -91,8 +94,12 @@ object SendPreflight {
         route: NetworkRoute,
         manifestPairs: List<Pair<File, String>>? = null,
         requireTrustedHost: Boolean = manifestPairs != null,
-        manifestTimeoutSeconds: Long = SSH_PROBE_TIMEOUT_SEC
+        manifestTimeoutSeconds: Long = SSH_PROBE_TIMEOUT_SEC,
+        destinationDeviceScope: DestinationDeviceScope? = null,
     ): PreflightOutcome {
+        if (destinationDeviceScope != null && (manifestPairs == null || !requireTrustedHost)) {
+            return PreflightOutcome.UnsafeAbort("Device evidence requires a trusted manifest preflight.")
+        }
         val user = machine.sshUser ?: run {
             logger.warn { "No SSH user for ${machine.name} — cannot run pre-flight check" }
             return PreflightOutcome.FallThrough
@@ -158,7 +165,9 @@ object SendPreflight {
 
         logger.info { "Pre-flight check: ${filePairs.size} file(s) on ${machine.name} (per-file fallback)" }
 
-        val perFileResult = if (manifestPairs != null) checkManifestFiles(manifestPairs, machine, route, manifestTimeoutSeconds)
+        val perFileResult = if (manifestPairs != null) checkManifestFiles(
+            manifestPairs, machine, route, manifestTimeoutSeconds, destinationDeviceScope,
+        )
             else runPerFileCheck(filePairs, machine, route, requireTrustedHost = requireTrustedHost)
         if (perFileResult == null) {
             // Fail closed: if per-file check failed (truncated SSH output, parse error),
@@ -172,13 +181,14 @@ object SendPreflight {
 
     private fun checkManifestFiles(
         manifest: List<Pair<File, String>>, machine: MachineProfile, route: NetworkRoute, timeoutSeconds: Long,
+        deviceScope: DestinationDeviceScope?,
     ): SendPreflightResult? {
         val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(timeoutSeconds)
         val entries = ArrayList<SendManifestEntry>(manifest.size)
         for (batch in manifest.asSequence().chunked(200)) {
             val remaining = java.util.concurrent.TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime())
             if (remaining <= 0) return null
-            val checked = runPerFileCheck(batch, machine, route, requireDigest = true, timeoutSeconds = remaining)
+            val checked = runPerFileCheck(batch, machine, route, requireDigest = true, timeoutSeconds = remaining, deviceScope = deviceScope)
                 ?: return null
             entries.addAll(checked.entries)
         }
@@ -480,14 +490,15 @@ object SendPreflight {
         route: NetworkRoute,
         requireDigest: Boolean = false,
         timeoutSeconds: Long = SSH_PROBE_TIMEOUT_SEC,
-        requireTrustedHost: Boolean = requireDigest
+        requireTrustedHost: Boolean = requireDigest,
+        deviceScope: DestinationDeviceScope? = null,
     ): SendPreflightResult? {
         val user = machine.sshUser ?: return null
         val host = route.targetAddress
         val port = machine.sshPort
         val portArgs = if (port != 22) listOf("-p", "$port") else emptyList()
 
-        val script = buildCheckScript(filePairs, requireDigest)
+        val script = buildCheckScript(filePairs, requireDigest, deviceScope)
 
         val cmd = lowPriority(
             listOf("ssh") + portArgs + listOf(
@@ -682,8 +693,11 @@ object SendPreflight {
      * For each file outputs: EXISTS|SIZE|SHA256  or  MISSING|0|NONE
      * SHA-256 is only computed when the remote file size matches the expected local size.
      */
-    private fun buildCheckScript(filePairs: List<Pair<File, String>>, requireDigest: Boolean): String {
+    private fun buildCheckScript(
+        filePairs: List<Pair<File, String>>, requireDigest: Boolean, deviceScope: DestinationDeviceScope?,
+    ): String {
         val sb = StringBuilder()
+        if (deviceScope != null) sb.appendLine(deviceScopePreamble(deviceScope))
         for ((ordinal, pair) in filePairs.withIndex()) {
             val (localFile, remotePath) = pair
             val prefix = if (requireDigest) "$ordinal|" else ""
@@ -703,18 +717,27 @@ object SendPreflight {
                     done
                 """.trimIndent())
             }
+            val beginProof = if (deviceScope == null) "" else """
+                case '$escapedPath' in "${'$'}root/"*) ;; *) exit 1 ;; esac
+                BEFORE=${'$'}(fingerprint '$escapedPath') || exit 1
+                case "${'$'}BEFORE" in "${'$'}expected_device|"*) ;; *) exit 1 ;; esac
+            """.trimIndent()
+            val endProof = if (deviceScope == null) "" else
+                """[ ! -L '$escapedPath' ] && [ "${'$'}(fingerprint '$escapedPath')" = "${'$'}BEFORE" ] || exit 1"""
             sb.appendLine("""
                 if [ -e '$escapedPath' ]; then
+                    $beginProof
                     SIZE=${'$'}(stat -c '%s' '$escapedPath' 2>/dev/null) ||
                         SIZE=${'$'}(stat -f '%z' '$escapedPath' 2>/dev/null) || exit 1
                     if [ "${'$'}SIZE" = "$expectedSize" ]; then
-                        HASH=${'$'}(shasum -a 256 2>/dev/null < '$escapedPath' | cut -d' ' -f1)
+                        HASH=${'$'}(shasum -a 256 2>/dev/null < '$escapedPath' | cut -d' ' -f1) || HASH=""
                         if [ -z "${'$'}HASH" ]; then
-                            HASH=${'$'}(sha256sum 2>/dev/null < '$escapedPath' | cut -d' ' -f1)
+                            HASH=${'$'}(sha256sum 2>/dev/null < '$escapedPath' | cut -d' ' -f1) || HASH=""
                         fi
                         if [ -z "${'$'}HASH" ]; then
                             HASH="NONE"
                         fi
+                        $endProof
                         echo "${prefix}EXISTS|${'$'}SIZE|${'$'}HASH"
                     else
                         echo "${prefix}EXISTS|${'$'}SIZE|NONE"
@@ -724,7 +747,34 @@ object SendPreflight {
                 fi
             """.trimIndent())
         }
+        if (deviceScope != null) sb.appendLine("scope_matches || exit 1")
         return sb.toString()
+    }
+
+    private fun deviceScopePreamble(scope: DestinationDeviceScope): String {
+        fun quote(value: String) = "'" + value.replace("'", "'\\''") + "'"
+        return """
+            set -o pipefail
+            root=${quote(scope.root)}
+            machine_id=${quote(scope.machineId)}
+            expected_device=${quote(scope.rootDevice)}
+            expected_inode=${quote(scope.rootInode)}
+            identity="${'$'}{DARKMESH_MACHINE_ID_FILE:-${'$'}HOME/.config/darkmesh/machine-id}"
+            case "${'$'}(uname -s)" in
+              Darwin) fingerprint() { stat -f '%d|%i|%z|%m|%c' "${'$'}1"; } ;;
+              Linux) fingerprint() { stat -c '%d|%i|%s|%y|%z' "${'$'}1"; } ;;
+              *) exit 1 ;;
+            esac
+            scope_matches() {
+                [ -f "${'$'}identity" ] && [ ! -L "${'$'}identity" ] &&
+                    [ "${'$'}(head -c 37 < "${'$'}identity")" = "${'$'}machine_id" ] &&
+                    [ "${'$'}(cd -P -- "${'$'}root" && pwd -P)" = "${'$'}root" ] || return 1
+                root_stat=${'$'}(fingerprint "${'$'}root") || return 1
+                case "${'$'}root_stat" in "${'$'}expected_device|${'$'}expected_inode|"*) return 0 ;; esac
+                return 1
+            }
+            scope_matches || exit 1
+        """.trimIndent()
     }
 
     private fun computeLocalSha256(file: File): String {
