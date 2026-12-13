@@ -1504,36 +1504,16 @@ private fun stageNewCatalogRoot(
             )
         """.trimIndent())
     }
-    val pending = db.prepareStatement("""
-        SELECT revision, digest, after_path, rows FROM offline_pending_roots WHERE origin=? AND root=?
-    """.trimIndent()).use {
-        it.setString(1, manifest.origin)
-        it.setString(2, manifest.root)
-        it.executeQuery().use { row ->
-            if (row.next()) PendingRootRows(row.getLong(1), row.getString(2), row.getString(3), row.getInt(4)) else null
-        }
-    }
-    if (pending != null && pending.digest != digest) require(manifest.revision > pending.revision) {
-        "New catalog root would replace newer or conflicting pending evidence"
-    }
+    val pending = readPendingRoot(db, manifest.origin, manifest.root)
+    requireCompatiblePendingRoot(pending, manifest.revision, digest)
     val previous = pending?.takeIf { it.digest == digest && it.rows >= 0 }
     if (previous == null) {
         // Rows without a published root are invisible to catalog readers. A superseded
         // upload discards only that root's unpublished rows, in bounded batches.
-        val removed = db.prepareStatement("""
-            DELETE FROM offline_locations WHERE origin=? AND root=? AND path IN (
-                SELECT path FROM offline_locations WHERE origin=? AND root=? ORDER BY path LIMIT 512
-            )
-        """.trimIndent()).use {
-            it.setString(1, manifest.origin)
-            it.setString(2, manifest.root)
-            it.setString(3, manifest.origin)
-            it.setString(4, manifest.root)
-            it.executeUpdate()
-        }
+        val removed = purgePendingRootBatch(db, manifest.origin, manifest.root)
         if (removed != 0) {
             // Mark the staged rows as invalid before cleanup can be interrupted or superseded.
-            savePendingRoot(db, manifest, digest, "", -1)
+            savePendingRoot(db, manifest.header(), digest, "", -1)
             return false
         }
     }
@@ -1563,26 +1543,55 @@ private fun stageNewCatalogRoot(
     require(total <= manifest.count)
     if (total < manifest.count) {
         require(inserted > 0 && last != null) { "Prepared catalog is missing rows" }
-        savePendingRoot(db, manifest, digest, last, total)
+        savePendingRoot(db, manifest.header(), digest, last, total)
         return false
     }
     writeActiveCatalogRoot(db, manifest.header(), digest)
     beforeCommit(db)
-    db.prepareStatement("DELETE FROM offline_pending_roots WHERE origin=? AND root=?").use {
-        it.setString(1, manifest.origin)
-        it.setString(2, manifest.root)
-        it.executeUpdate()
-    }
     return true
 }
 
+private fun hasPendingRootTable(db: Connection): Boolean = db.createStatement().use {
+    it.executeQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='offline_pending_roots'").use { rows -> rows.next() }
+}
+
+private fun readPendingRoot(db: Connection, origin: String, root: String): PendingRootRows? =
+    db.prepareStatement("""
+        SELECT revision, digest, after_path, rows FROM offline_pending_roots WHERE origin=? AND root=?
+    """.trimIndent()).use {
+        it.setString(1, origin)
+        it.setString(2, root)
+        it.executeQuery().use { row ->
+            if (row.next()) PendingRootRows(row.getLong(1), row.getString(2), row.getString(3), row.getInt(4)) else null
+        }
+    }
+
+private fun requireCompatiblePendingRoot(pending: PendingRootRows?, revision: Long, digest: String) {
+    require(pending == null || revision > pending.revision || revision == pending.revision && digest == pending.digest) {
+        "Catalog activation would replace newer or conflicting pending evidence"
+    }
+}
+
+private fun purgePendingRootBatch(db: Connection, origin: String, root: String): Int =
+    db.prepareStatement("""
+        DELETE FROM offline_locations WHERE origin=? AND root=? AND path IN (
+            SELECT path FROM offline_locations WHERE origin=? AND root=? ORDER BY path LIMIT 512
+        )
+    """.trimIndent()).use {
+        it.setString(1, origin)
+        it.setString(2, root)
+        it.setString(3, origin)
+        it.setString(4, root)
+        it.executeUpdate()
+    }
+
 private fun savePendingRoot(
-    db: Connection, manifest: PagedCatalog, digest: String, after: String, rows: Int,
+    db: Connection, snapshot: SharedCatalog, digest: String, after: String, rows: Int,
 ) {
     db.prepareStatement("INSERT OR REPLACE INTO offline_pending_roots VALUES (?,?,?,?,?,?)").use {
-        it.setString(1, manifest.origin)
-        it.setString(2, manifest.root)
-        it.setLong(3, manifest.revision)
+        it.setString(1, snapshot.origin)
+        it.setString(2, snapshot.root)
+        it.setLong(3, snapshot.revision)
         it.setString(4, digest)
         it.setString(5, after)
         it.setInt(6, rows)
@@ -1814,6 +1823,13 @@ private fun writeActiveCatalogRoot(db: Connection, snapshot: SharedCatalog, dige
         it.setInt(7, if (snapshot.withdrawn) 1 else 0)
         it.executeUpdate()
     }
+    if (hasPendingRootTable(db)) {
+        db.prepareStatement("DELETE FROM offline_pending_roots WHERE origin=? AND root=?").use {
+            it.setString(1, snapshot.origin)
+            it.setString(2, snapshot.root)
+            it.executeUpdate()
+        }
+    }
 }
 
 private fun applyLocationChanges(db: Connection, delta: CatalogDelta): Int {
@@ -1882,6 +1898,7 @@ private fun activateSnapshot(
 ) {
     fun expired() = deadline?.let { System.nanoTime() - it >= 0 } == true
     if (expired()) throw catalogPullDeferred()
+    var deferredAfterPurge = false
     DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
         val busyMillis = deadline?.let { TimeUnit.NANOSECONDS.toMillis(it - System.nanoTime()).coerceIn(0, 3000) } ?: 3000
         db.createStatement().use { it.execute("PRAGMA busy_timeout=$busyMillis") }
@@ -1901,18 +1918,20 @@ private fun activateSnapshot(
                 override fun progress(): Int = if (expired()) 1 else 0
             })
             ensureOfflineCatalogTables(db)
-            val alreadyActive = db.prepareStatement("SELECT revision, digest, withdrawn FROM offline_roots WHERE origin=? AND root=?").use {
-                it.setString(1, snapshot.origin)
-                it.setString(2, snapshot.root)
-                it.executeQuery().use { rows ->
-                    if (!rows.next()) false else {
-                        val revision = rows.getLong(1)
-                        val same = snapshot.revision == revision && digest == rows.getString(2)
-                        require(same || snapshot.revision > revision && rows.getInt(3) == 0) {
-                            "Stale, conflicting, or withdrawn snapshot"
-                        }
-                        same
-                    }
+            val current = cursor(db, snapshot.origin, snapshot.root)
+            val alreadyActive = current != null && current.revision == snapshot.revision && current.digest == digest
+            require(current == null || alreadyActive || snapshot.revision > current.revision && !current.withdrawn) {
+                "Stale, conflicting, or withdrawn snapshot"
+            }
+            if (current == null && hasPendingRootTable(db)) {
+                val pending = readPendingRoot(db, snapshot.origin, snapshot.root)
+                requireCompatiblePendingRoot(pending, snapshot.revision, digest)
+                if (pending != null && purgePendingRootBatch(db, snapshot.origin, snapshot.root) != 0) {
+                    savePendingRoot(db, snapshot, digest, "", -1)
+                    if (expired()) throw catalogPullDeferred()
+                    db.createStatement().use { it.execute("COMMIT") }
+                    deferredAfterPurge = true
+                    return@use
                 }
             }
             if (alreadyActive) {
@@ -1923,7 +1942,7 @@ private fun activateSnapshot(
                 return
             }
             if (comparisonBase != null) {
-                if (cursor(db, snapshot.origin, snapshot.root) != comparisonBase) throw catalogPullDeferred()
+                if (current != comparisonBase) throw catalogPullDeferred()
                 db.prepareStatement("""
                     SELECT 1 FROM prepared.prepared_comparison
                     WHERE id=1 AND base_revision=? AND base_digest=? AND target_digest=? AND phase='READY'
@@ -2025,4 +2044,7 @@ private fun activateSnapshot(
             throw failure
         }
     }
+    if (deferredAfterPurge) throw CliktError(
+        "Superseded unpublished catalog rows are still being cleared.", statusCode = CATALOG_DEFERRED_STATUS,
+    )
 }
