@@ -66,7 +66,8 @@ jobs:
         working-directory: choam
         run: ./gradlew -PreleaseArtifact=true distZip
 
-      - name: Check packaged Sietch revision
+      - name: Check packaged Sietch dependency
+        id: packaged_sietch
         working-directory: choam
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.VERSION }}
@@ -74,7 +75,19 @@ jobs:
         run: |
           set -euo pipefail
           prefix="choam-${RELEASE_VERSION}"
-          [[ "$(unzip -p "build/distributions/${prefix}.zip" "${prefix}/SIETCH_RELEASE_REVISION")" == "$SIETCH_REVISION" ]]
+          zip="build/distributions/${prefix}.zip"
+          [[ "$(unzip -p "$zip" "${prefix}/SIETCH_RELEASE_REVISION")" == "$SIETCH_REVISION" ]]
+          shopt -s nullglob
+          jars=(../sietch/sietch-core/build/libs/sietch-core-*.jar)
+          [[ "${#jars[@]}" == 1 ]]
+          jar=${jars[0]##*/}
+          packaged=$(mktemp)
+          trap 'rm -f "$packaged"' EXIT
+          unzip -p "$zip" "${prefix}/lib/$jar" > "$packaged"
+          cmp -s "${jars[0]}" "$packaged"
+          printf 'jar_digest=%s\n' "$(shasum -a 256 "$packaged" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          version=${jar#sietch-core-}
+          printf 'jar_version=%s\n' "${version%.jar}" >> "$GITHUB_OUTPUT"
 
       - name: Compute SHA256 of release zip
         id: sha
@@ -97,12 +110,20 @@ jobs:
             --repo jlmalone/homebrew-tap \
             --clobber
 
-      - name: Update Homebrew formula
+      - name: Update Homebrew formula and release manifest
         env:
           GH_TOKEN: ${{ secrets.REPO_ACCESS_TOKEN }}
+          SIETCH_REVISION: ${{ steps.sietch.outputs.revision }}
+          SIETCH_JAR_DIGEST: ${{ steps.packaged_sietch.outputs.jar_digest }}
+          SIETCH_JAR_VERSION: ${{ steps.packaged_sietch.outputs.jar_version }}
         run: |
+          set -euo pipefail
           VERSION=${{ steps.version.outputs.VERSION }}
           SHA=${{ steps.sha.outputs.SHA256 }}
+          ZIP="choam/build/distributions/choam-${VERSION}.zip"
+          BYTES=$(stat -c %s "$ZIP")
+          SOURCE=$(git -C choam rev-parse --verify HEAD)
+          URL="https://github.com/jlmalone/homebrew-tap/releases/download/choam-v${VERSION}/choam-${VERSION}.zip"
 
           git clone https://x-access-token:${GH_TOKEN}@github.com/jlmalone/homebrew-tap.git /tmp/homebrew-tap
           cd /tmp/homebrew-tap
@@ -138,8 +159,31 @@ jobs:
           end
           EOF
 
+          tap_commit=$(git rev-parse --verify HEAD)
+          jq --arg version "$VERSION" --arg url "$URL" --arg digest "$SHA" --arg source "$SOURCE" \
+            --argjson bytes "$BYTES" --arg tap "$tap_commit" --arg sietch "$SIETCH_REVISION" \
+            --arg jar_digest "$SIETCH_JAR_DIGEST" --arg jar_version "$SIETCH_JAR_VERSION" '
+              if .schema != 1 or .components.choam.package != "Formula/choam.rb" then
+                error("Unsupported Darkmesh release manifest")
+              else
+                .components.choam |= (
+                  if .version != $version then
+                    .previousPackage = ((del(.package, .previousPackage, .previousCompatible)) + {tapCommit: $tap})
+                    | .previousCompatible = null
+                  else . end
+                  | .version = $version | .sourceCommit = $source | .artifactUrl = $url
+                  | .artifactBytes = $bytes | .artifactSha256 = $digest
+                  | .embeddedSietchCommit = $sietch
+                  | .embeddedSietchArtifact = {version: $jar_version, sha256: $jar_digest}
+                  | .catalogFormats = null | .availableCapabilities = null
+                )
+              end
+            ' darkmesh-release-manifest.json > darkmesh-release-manifest.json.tmp
+          mv darkmesh-release-manifest.json.tmp darkmesh-release-manifest.json
+
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git config user.name "github-actions[bot]"
-          git add Formula/choam.rb
+          git add Formula/choam.rb darkmesh-release-manifest.json
+          if git diff --cached --quiet; then exit 0; fi
           git commit -m "Update choam to v${VERSION}"
           git push
