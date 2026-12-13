@@ -34,6 +34,7 @@ internal class MoveCleanupJournal(
         val sourceParentKey: String?,
         val sourceChangeTime: String?,
         val registryReconciledAt: String? = null,
+        val unixFsCid: String? = null,
     )
 
     private fun readConnection(): Connection =
@@ -93,11 +94,12 @@ internal class MoveCleanupJournal(
             val parentKey = if (hasColumn(connection, "source_parent_key")) "source_parent_key" else "NULL"
             val changeTime = if (hasColumn(connection, "source_change_time")) "source_change_time" else "NULL"
             val reconciledAt = if (hasColumn(connection, "registry_reconciled_at")) "registry_reconciled_at" else "NULL"
+            val unixFsCid = if (hasColumn(connection, "unixfs_cid")) "unixfs_cid" else "NULL"
             connection.prepareStatement(
                 """
                 SELECT attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
                        source_sha256, destination_machine, destination_path, authorized_at, outcome, finished_at,
-                       $sourceMachine, $parentKey, $changeTime, $reconciledAt
+                       $sourceMachine, $parentKey, $changeTime, $reconciledAt, $unixFsCid
                 FROM move_cleanup_attempts WHERE attempt_id = ?
                 """.trimIndent()
             ).use { statement ->
@@ -108,7 +110,7 @@ internal class MoveCleanupJournal(
                         rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4),
                         rows.getLong(5), rows.getString(6), rows.getString(7), rows.getString(8),
                         rows.getString(9), rows.getString(10), rows.getString(11), rows.getString(12),
-                        rows.getString(13), rows.getString(14), rows.getString(15), rows.getString(16)
+                        rows.getString(13), rows.getString(14), rows.getString(15), rows.getString(16), rows.getString(17)
                     )
                 }
             }
@@ -140,7 +142,8 @@ internal class MoveCleanupJournal(
                         registry_source_machine TEXT,
                         source_parent_key TEXT,
                         source_change_time TEXT,
-                        registry_reconciled_at TEXT
+                        registry_reconciled_at TEXT,
+                        unixfs_cid TEXT
                     )
                     """.trimIndent()
                 )
@@ -156,7 +159,7 @@ internal class MoveCleanupJournal(
                     ON move_cleanup_attempts(queue_entry_id)
                 """.trimIndent())
             }
-            for (column in listOf("registry_source_machine", "source_parent_key", "source_change_time", "registry_reconciled_at")) {
+            for (column in listOf("registry_source_machine", "source_parent_key", "source_change_time", "registry_reconciled_at", "unixfs_cid")) {
                 if (hasColumn(connection, column)) continue
                 try {
                     connection.createStatement().use {
@@ -333,31 +336,37 @@ internal class MoveCleanupJournal(
             destinationPath + Path.of(guard.sourcePath).fileName
         } else destinationPath
         val registry = database.resolveSibling("unified_registry.db")
-        val observed = sourceMachine?.let {
-            MoveRegistryReconciler.observeDestination(registry, destinationMachine, destination, guard.fingerprint)
-        }
-        if (observed?.passed == false) {
-            return CleanupResult(
-                VerifyResult(false, "Verified destination could not be recorded in the registry. Source retained."),
-                observed,
-            )
-        }
-        if (sourceMachine != null) {
-            val sourceLocations = MoveRegistryReconciler.verifySourceLocations(
-                registry, sourceMachine, guard.sourcePath, guard.fingerprint
-            )
-            if (!sourceLocations.passed) {
-                return CleanupResult(
-                    VerifyResult(false, "Source retained pending registry reconciliation."),
-                    sourceLocations,
+        var unixFsCid: String? = null
+        val observed = sourceMachine?.let { machine ->
+            fun checkLocations(alias: String?): VerifyResult {
+                val destinationEvidence = MoveRegistryReconciler.observeDestination(
+                    registry, destinationMachine, destination, guard.fingerprint, alias
+                )
+                if (!destinationEvidence.passed) return destinationEvidence
+                return MoveRegistryReconciler.verifySourceLocations(
+                    registry, machine, guard.sourcePath, guard.fingerprint, alias
                 )
             }
+            val initial = checkLocations(null)
+            if (initial.detail == MoveRegistryReconciler.DESTINATION_CONFLICT ||
+                initial.detail == MoveRegistryReconciler.SOURCE_CONFLICT
+            ) {
+                unixFsCid = MoveUnixFsProof.capture(guard)
+            }
+            val checked = unixFsCid?.let(::checkLocations) ?: initial
+            if (!checked.passed) {
+                return CleanupResult(
+                    VerifyResult(false, "Source retained pending registry reconciliation."),
+                    checked,
+                )
+            }
+            checked
         }
         val attempt = UUID.randomUUID().toString()
-        val removal = remove(guard, destinationMachine, destination, queueEntryId, sourceMachine, attempt)
+        val removal = remove(guard, destinationMachine, destination, queueEntryId, sourceMachine, attempt, unixFsCid)
         val registryResult = if (removal.passed && sourceMachine != null) {
             val result = MoveRegistryReconciler.reconcile(
-                registry, sourceMachine, guard.sourcePath, destinationMachine, destination, guard.fingerprint
+                registry, sourceMachine, guard.sourcePath, destinationMachine, destination, guard.fingerprint, unixFsCid
             )
             recordRegistryResult(attempt, result)
         } else observed
@@ -372,7 +381,7 @@ internal class MoveCleanupJournal(
         queueEntryId: String? = null,
         registrySourceMachine: String? = null
     ): VerifyResult = remove(
-        guard, destinationMachine, destinationPath, queueEntryId, registrySourceMachine, UUID.randomUUID().toString()
+        guard, destinationMachine, destinationPath, queueEntryId, registrySourceMachine, UUID.randomUUID().toString(), null
     )
 
     private fun remove(
@@ -382,6 +391,7 @@ internal class MoveCleanupJournal(
         queueEntryId: String?,
         registrySourceMachine: String?,
         attempt: String,
+        unixFsCid: String?,
     ): VerifyResult {
         val fingerprint = guard.fingerprint
         val digest = fingerprint.sha256 ?: return VerifyResult(false, "Missing cleanup source digest")
@@ -397,8 +407,8 @@ internal class MoveCleanupJournal(
                     INSERT INTO move_cleanup_attempts
                         (attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
                          source_sha256, destination_machine, destination_path, authorized_at, registry_source_machine,
-                         source_parent_key, source_change_time)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         source_parent_key, source_change_time, unixfs_cid)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """.trimIndent()
                 ).use { statement ->
                     statement.setString(1, attempt)
@@ -417,6 +427,7 @@ internal class MoveCleanupJournal(
                     statement.setString(11, registrySourceMachine)
                     statement.setString(12, sourceParentKey)
                     statement.setString(13, fingerprint.changeTime?.toString())
+                    statement.setString(14, unixFsCid)
                     check(statement.executeUpdate() == 1)
                 }
             }

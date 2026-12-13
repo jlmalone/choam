@@ -10,6 +10,7 @@ import vision.salient.choam.dag.ConfigResolver
 import vision.salient.choam.network.NetworkDetector
 import vision.salient.choam.sync.MoveCleanupJournal
 import vision.salient.choam.sync.MoveRegistryReconciler
+import vision.salient.choam.sync.MoveUnixFsProof
 import vision.salient.choam.sync.PostTransferVerifier
 import vision.salient.choam.sync.QueueRunLock
 import vision.salient.choam.sync.SourceFingerprint
@@ -107,6 +108,7 @@ class MoveCleanupCommand : CliktCommand(
         echo("  Destination at verification: ${attempt.destinationMachine}:${attempt.destinationPath}")
         echo("  Verified bytes: ${attempt.sourceSize}")
         echo("  Verified SHA-256: ${attempt.sourceSha256}")
+        attempt.unixFsCid?.let { echo("  UnixFS identity recorded: $it") }
         echo("  Cleanup authorized: ${attempt.authorizedAt}")
         echo("  Recorded outcome: ${attempt.outcome ?: "PENDING"}")
         val staged = moveCleanupStage(Path.of(attempt.sourcePath), attempt.id)
@@ -174,7 +176,8 @@ class MoveCleanupCommand : CliktCommand(
                 echo("Recorded current source absence. The original unlink remains unconfirmed.")
             }
             val registry = Path.of(System.getProperty("user.home"), ".choam", "unified_registry.db")
-            val observed = MoveRegistryReconciler.observeDestination(registry, remote.name, attempt.destinationPath, fingerprint)
+            val unixFsCid = attempt.unixFsCid?.takeIf(MoveUnixFsProof::accepts)
+            val observed = MoveRegistryReconciler.observeDestination(registry, remote.name, attempt.destinationPath, fingerprint, unixFsCid)
             if (!observed.passed) throw CliktError(observed.detail)
             if (unconfirmed) {
                 echo("Verified destination location recorded. Source location retained because removal was unconfirmed.")
@@ -182,7 +185,7 @@ class MoveCleanupCommand : CliktCommand(
             }
             val reconciliation = MoveRegistryReconciler.reconcile(
                 registry,
-                sourceMachine, attempt.sourcePath, remote.name, attempt.destinationPath, fingerprint
+                sourceMachine, attempt.sourcePath, remote.name, attempt.destinationPath, fingerprint, unixFsCid
             )
             val result = journal.recordRegistryResult(attempt.id, reconciliation)
             if (!result.passed) throw CliktError(result.detail)

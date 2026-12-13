@@ -246,7 +246,7 @@ class SourceGuard private constructor(
             return identity.copy(sha256 = digest)
         }
 
-        private fun moveIdentity(path: Path): SourceFingerprint {
+        internal fun moveIdentity(path: Path): SourceFingerprint {
             val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
             val key = attrs.fileKey()
             if (!attrs.isRegularFile || key == null) throw IOException("MOVE source lacks a regular-file identity")
