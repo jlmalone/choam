@@ -220,9 +220,17 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 it.validatedAt.toString(), it.snapshotKind?.name,
             )
         }
-        fun publishFreshness(digest: String) {
+        fun saveLocalReceipt(digest: String): (Connection) -> Unit {
+            val receipt = scanReceipt(digest)
+            return { db ->
+                if (receipt != null) recordCatalogFreshness(db, receipt, requireNotNull(validation).validatedAt, peer = false)
+            }
+        }
+        fun publishFreshness(digest: String, refreshIndex: Boolean = false) {
             val receipt = scanReceipt(digest) ?: return
-            recordCatalogFreshness(Path.of(index), receipt, requireNotNull(validation).validatedAt, peer = false)
+            if (refreshIndex) {
+                recordCatalogFreshness(Path.of(index), receipt, requireNotNull(validation).validatedAt, peer = false)
+            }
             val scanPath = directory.resolve("${local.rootId}.scan")
             val content = Json.encodeToString(CatalogScanReceipt.serializer(), receipt)
             if (Files.notExists(scanPath) || Files.size(scanPath) != content.length.toLong() || readBounded(scanPath) != content) {
@@ -277,26 +285,35 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     if (!publicationMatches) {
                         val publishedLocations = previousPages?.let { pagedLocations(it, directory) }
                             ?: previous.locations.asSequence()
-                        require(publishedLocations.zip(locations).all { (published, observed) -> published == observed }) {
-                            "Publication would overwrite a current revision"
+                        val observed = locations.iterator()
+                        var compared = 0
+                        for (published in publishedLocations) {
+                            checkPublishTime()
+                            require(observed.hasNext() && published == observed.next()) {
+                                "Publication would overwrite a current revision"
+                            }
+                            compared++
                         }
+                        require(compared == count && !observed.hasNext()) { "Published and observed row counts differ" }
                         rememberPublication(existingDigest)
                     }
-                    if (active != CatalogCursor(revision, existingDigest, false)) {
+                    val alreadyActive = active == CatalogCursor(revision, existingDigest, false)
+                    if (!alreadyActive) {
                         val replay = if (previousPages != null && active != null) {
                             readPublishedPagedDelta(directory, header, existingDigest, active)
                         } else null
                         if (replay != null) {
-                            activateDelta(localIndex, replay, deadline)
+                            activateDelta(localIndex, replay, deadline, saveLocalReceipt(existingDigest))
                         } else if (previousPages != null) {
                             activateLocalPages(localIndex, directory, previousPages, existingDigest, scanReceipt(existingDigest))
                         } else {
-                            activateSnapshot(localIndex, header, existingDigest, locations, count, deadline = deadline)
+                            activateSnapshot(localIndex, header, existingDigest, locations, count, deadline = deadline,
+                                beforeCommit = saveLocalReceipt(existingDigest))
                         }
                     } else {
                         reapRetiredCatalogRows(localIndex, header.origin, header.root)
                     }
-                    publishFreshness(existingDigest)
+                    publishFreshness(existingDigest, refreshIndex = alreadyActive)
                     val head = directory.resolve("${header.root}.head")
                     val expected = "$revision $existingDigest"
                     if (Files.notExists(head) || Files.size(head) != expected.length.toLong() ||
@@ -337,10 +354,10 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     if (previous != null && revision - previous.revision == 1L) {
                         Files.deleteIfExists(directory.resolve("${header.root}.${previous.revision}.delta"))
                     }
-                    writePublication(path, paged)
-                    Files.deleteIfExists(packingPath)
                     val pagedDigest = published.digest
                     rememberPublication(pagedDigest)
+                    writePublication(path, paged)
+                    Files.deleteIfExists(packingPath)
                     writePublication(directory.resolve("${header.root}.head"), "$revision $pagedDigest")
                     pruneDeltas(directory, header.root, revision)
                     prunePublishedPages(directory, header.root, publishedEnvelope, published)
@@ -348,7 +365,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     if (incremental != null && readCursor(localIndex, header.origin, header.root) ==
                         CatalogCursor(incremental.baseRevision, incremental.baseDigest, false)
                     ) {
-                        activateDelta(localIndex, incremental, deadline)
+                        activateDelta(localIndex, incremental, deadline, saveLocalReceipt(pagedDigest))
                     } else {
                         activateLocalPages(localIndex, directory, manifest, pagedDigest, scanReceipt(pagedDigest))
                     }
@@ -364,21 +381,25 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                         writePublication(directory.resolve("${snapshot.root}.${delta.baseRevision}.delta"), encoded)
                     }
                 }
+                val snapshotDigest = digest(payload)
+                rememberPublication(snapshotDigest)
                 writePublication(path, envelope)
                 Files.deleteIfExists(packingPath)
-                rememberPublication(digest(payload))
-                writePublication(directory.resolve("${snapshot.root}.head"), "$revision ${digest(payload)}")
+                writePublication(directory.resolve("${snapshot.root}.head"), "$revision $snapshotDigest")
                 pruneDeltas(directory, snapshot.root, revision)
                 prunePublishedPages(directory, snapshot.root, publishedEnvelope, null)
                 val localIndex = Path.of(index)
-                if (delta != null && readCursor(localIndex, snapshot.origin, snapshot.root)?.revision == delta.baseRevision) {
-                    val changed = activateDelta(localIndex, delta, deadline)
+                if (delta != null && readCursor(localIndex, snapshot.origin, snapshot.root) ==
+                    CatalogCursor(delta.baseRevision, delta.baseDigest, false)
+                ) {
+                    val changed = activateDelta(localIndex, delta, deadline, saveLocalReceipt(snapshotDigest))
                     echo("Changed $changed local locations")
                 } else {
-                    activateSnapshot(localIndex, snapshot, digest(payload))
+                    activateSnapshot(localIndex, snapshot, snapshotDigest, deadline = deadline,
+                        beforeCommit = saveLocalReceipt(snapshotDigest))
                 }
                 if (snapshot.withdrawn) reapRetiredCatalogRows(localIndex, snapshot.origin, snapshot.root)
-                publishFreshness(digest(payload))
+                publishFreshness(snapshotDigest)
                 echo("Published revision $revision")
             }
         }
