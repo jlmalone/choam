@@ -142,18 +142,27 @@ object PostTransferVerifier {
         machine: MachineProfile,
         route: NetworkRoute
     ): DirectoryVerifyResult {
+        val manifest = try {
+            DirectoryMoveManifest.capture(sourceDir.toPath())
+        } catch (error: java.io.IOException) {
+            return DirectoryVerifyResult(0, listOf(error.message ?: "Source manifest unavailable"), emptyList())
+        }
+        return verifyDirectory(manifest, remoteDirPath, machine, route)
+    }
+
+    internal fun verifyDirectory(
+        manifest: DirectoryMoveManifest,
+        remoteDirPath: String,
+        machine: MachineProfile,
+        route: NetworkRoute
+    ): DirectoryVerifyResult {
         val user = machine.sshUser
             ?: return DirectoryVerifyResult(0, listOf("SSH user not configured"), emptyList())
         val host = route.targetAddress
         val port = machine.sshPort
 
-        val allFiles = filesToVerify(sourceDir)
-        if (allFiles.isEmpty()) {
-            return DirectoryVerifyResult(0, emptyList(), emptyList())
-        }
-
         val remoteBase = if (remoteDirPath.endsWith("/")) remoteDirPath.dropLast(1) else remoteDirPath
-        val relativePaths = allFiles.map { it.relativeTo(sourceDir).path }
+        val relativePaths = manifest.files.keys.toList()
 
         // Batch SSH: get size + SHA-256 for each remote file
         // Output uses a batch-local index so file names never enter the response grammar.
@@ -228,7 +237,18 @@ object PostTransferVerifier {
             }
         }
 
-        return classify(sourceDir, allFiles, remoteData)
+        val failed = mutableListOf<String>()
+        val hashMismatches = mutableListOf<String>()
+        for ((path, fingerprint) in manifest.files) {
+            val remote = remoteData[path]
+            if (remote == null || remote.first != fingerprint.size) {
+                failed.add(path)
+            } else if (remote.second != fingerprint.sha256) {
+                failed.add(path)
+                hashMismatches.add(path)
+            }
+        }
+        return DirectoryVerifyResult(manifest.files.size - failed.size, failed, hashMismatches)
     }
 
     /**
