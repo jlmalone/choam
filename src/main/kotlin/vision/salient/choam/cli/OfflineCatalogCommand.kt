@@ -669,6 +669,30 @@ private class PullCatalog : CliktCommand(name = "pull") {
         ).use { channel ->
             channel.lock().use {
                 val preparedIndex = stage.resolve("$root.prepared.$manifestDigest.db")
+                val marker = stage.resolve("$root.ready.json")
+                fun finishPreparation(receivedBytes: Int) {
+                    val pending = PendingCatalogActivation(peer, envelope, receipt)
+                    writePublication(marker, Json.encodeToString(PendingCatalogActivation.serializer(), pending))
+                    activatePrepared(indexPath, manifest, manifestDigest, preparedIndex, marker, receipt)
+                    echo("Local index at revision ${manifest.revision}, received $receivedBytes bytes (paged snapshot)")
+                }
+                // A peer recheck can return the same manifest after a local-only retry.
+                // The verified SQLite stage can outlive both that retry and its page cache.
+                checkPullTime()
+                if (Files.isRegularFile(preparedIndex, NOFOLLOW_LINKS)) {
+                    val ready = try {
+                        DriverManager.getConnection("jdbc:sqlite:${preparedIndex.toAbsolutePath().toUri()}?mode=ro").use {
+                            hasCompletePreparedRows(it, manifest, manifestDigest)
+                        }
+                    } catch (failure: SQLException) {
+                        if (!failure.isIndexContention()) throw failure
+                        throw CliktError("Catalog preparation is busy.", statusCode = CATALOG_DEFERRED_STATUS)
+                    }
+                    if (ready) {
+                        finishPreparation(manifestBytes)
+                        return
+                    }
+                }
                 retireSupersededPreparation(stage, root, preparedIndex.fileName.toString())
                 val seed = stage.resolve("$root.seed.$manifestDigest.db")
                 retireSupersededPreparation(stage, root, seed.fileName.toString(), kind = "seed")
@@ -697,7 +721,6 @@ private class PullCatalog : CliktCommand(name = "pull") {
                         available++
                     }
                 }
-                val marker = stage.resolve("$root.ready.json")
                 val fallback = stage.resolve("$root.seed-fallback")
                 val useSeed = Files.notExists(indexPath, NOFOLLOW_LINKS) &&
                     (!Files.isRegularFile(fallback, NOFOLLOW_LINKS) || readBounded(fallback) != manifestDigest)
@@ -722,9 +745,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
                         "Downloaded $available/${manifest.pages.size} pages, prepared $preparedPages, received $totalBytes bytes. Active revision preserved.",
                         statusCode = CATALOG_DEFERRED_STATUS)
                 }
-                writePublication(marker, Json.encodeToString(PendingCatalogActivation.serializer(), PendingCatalogActivation(peer, envelope, receipt)))
-                activatePrepared(indexPath, manifest, manifestDigest, preparedIndex, marker, receipt)
-                echo("Local index at revision ${manifest.revision}, received $totalBytes bytes (paged snapshot)")
+                finishPreparation(totalBytes)
             }
         }
     }
@@ -1338,6 +1359,23 @@ private enum class ComparisonPhase { UPSERTS, REMOVALS, READY, FULL_MERGE }
 
 private data class CatalogComparison(val phase: ComparisonPhase, val after: String, val bytes: Long)
 
+private fun hasCompletePreparedRows(db: Connection, manifest: PagedCatalog, digest: String): Boolean =
+    db.createStatement().use { statement ->
+        val exists = statement.executeQuery("""
+            SELECT COUNT(*) FROM main.sqlite_master
+            WHERE type='table' AND name IN ('prepared_catalog', 'prepared_row_checkpoint')
+        """.trimIndent()).use { it.next() && it.getInt(1) == 2 }
+        if (!exists) return@use false
+        statement.executeQuery("""
+            SELECT p.digest, p.pages, c.rows
+            FROM main.prepared_catalog p JOIN main.prepared_row_checkpoint c ON c.id=p.id AND c.pages=p.pages
+            WHERE p.id=1
+        """.trimIndent()).use {
+            it.next() && it.getString(1) == digest &&
+                it.getInt(2) == manifest.pages.size && it.getLong(3) == manifest.count.toLong()
+        }
+    }
+
 private fun activateVerifiedPages(
     indexPath: Path, manifest: PagedCatalog, digest: String, preparedIndex: Path,
     deadline: Long?, checkTime: () -> Unit, beforeCommit: (Connection) -> Unit,
@@ -1374,25 +1412,7 @@ private fun comparePreparedCatalog(
         }
         db.autoCommit = false
         if (cursor(db, manifest.origin, manifest.root, attached = true) != base) throw catalogPullDeferred()
-        val hasCount = db.createStatement().use countStatement@{ statement ->
-            val exists = statement.executeQuery("""
-                SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_row_checkpoint'
-            """.trimIndent()).use { it.next() }
-            if (!exists) return@countStatement false
-            statement.executeQuery("""
-                SELECT p.digest, p.pages, c.rows
-                FROM prepared_catalog p JOIN prepared_row_checkpoint c ON c.id=p.id AND c.pages=p.pages
-                WHERE p.id=1
-            """.trimIndent()).use countRow@{
-                if (!it.next()) return@countRow false
-                require(it.getString(1) == digest &&
-                    it.getInt(2) == manifest.pages.size && it.getInt(3) == manifest.count) {
-                    "Prepared catalog does not match its manifest"
-                }
-                true
-            }
-        }
-        if (!hasCount) return@use null
+        if (!hasCompletePreparedRows(db, manifest, digest)) return@use null
         val stored = db.prepareStatement("""
             SELECT phase, after_path, change_bytes FROM prepared_comparison
             WHERE id=1 AND base_revision=? AND base_digest=? AND target_digest=?
