@@ -219,6 +219,12 @@ its place in the rotation. A definitive scan result clears the allowance.
 If a completed scan's publication is interrupted, maintenance tries publishing
 the installed catalog on that root's next turn before running another scan.
 
+Set `activationRetrySeconds` to allow a longer local-only retry for a fully
+prepared peer catalog. It must be between 34 and `totalSeconds`, and includes
+two seconds reserved for process exit. Ordinary peer pulls keep their
+34-second limit. When the longer window does not fit later in a cycle, the
+prepared work waits for the root's next turn.
+
 `choam offline-catalog reconcile <index> <origin> <root> <machine> <root-path>`
 compares local MOVE cleanup attempts with one explicitly mapped published
 catalog root. It reads at most 100 journal rows per invocation. Pass

@@ -34,12 +34,15 @@ private data class MaintenanceConfiguration(
     val totalSeconds: Long = 110,
     val publishSeconds: Long = 8,
     val continuationScanSeconds: Long? = null,
+    val activationRetrySeconds: Long? = null,
 )
 
 @Serializable
 private data class PeerCatalog(val host: String, val origin: String, val root: String)
 
 private const val SCAN_EXIT_ALLOWANCE_SECONDS = 12L
+private const val PEER_PULL_SECONDS = 34L
+private const val PEER_EXIT_ALLOWANCE_SECONDS = 2L
 
 internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help = "Run one bounded offline catalog maintenance cycle") {
     private val configPath by argument("configuration-file")
@@ -90,6 +93,11 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         config.continuationScanSeconds?.let {
             require(it in config.scanSeconds..(config.totalSeconds - config.publishSeconds - SCAN_EXIT_ALLOWANCE_SECONDS)) {
                 "Continuation scan time must fit before the publication and process-exit budgets"
+            }
+        }
+        config.activationRetrySeconds?.let {
+            require(it in PEER_PULL_SECONDS..config.totalSeconds) {
+                "Prepared catalog activation time must fit the maintenance cycle"
             }
         }
     }
@@ -156,14 +164,19 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             } else {
                 val peerPosition = position - localCount
                 val peer = config.peers[peerPosition]
-                val pullSeconds = minOf(34L, TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime()))
-                if (pullSeconds <= 2) CATALOG_DEFERRED_STATUS else {
+                val preparedOnly = config.activationRetrySeconds != null &&
+                    hasPreparedCatalogActivation(Path.of(config.indexPath), peer.root)
+                val pullLimit = if (preparedOnly) requireNotNull(config.activationRetrySeconds) else PEER_PULL_SECONDS
+                val pullSeconds = minOf(pullLimit, TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime()))
+                val waitForRotation = preparedOnly && offset != 0 && pullSeconds < pullLimit
+                if (pullSeconds <= PEER_EXIT_ALLOWANCE_SECONDS || waitForRotation) CATALOG_DEFERRED_STATUS else {
+                    val localMode = if (preparedOnly) listOf("--prepared-only") else emptyList()
                     val pull = choam + listOf(
-                        "pull", "--ssh-config", config.sshConfigPath, "--max-seconds", (pullSeconds - 2).toString(),
-                        peer.host, peer.origin, peer.root, config.indexPath,
-                    )
+                        "pull", "--ssh-config", config.sshConfigPath,
+                        "--max-seconds", (pullSeconds - PEER_EXIT_ALLOWANCE_SECONDS).toString(),
+                    ) + localMode + listOf(peer.host, peer.origin, peer.root, config.indexPath)
                     stage("pull ${peerPosition + 1}", pull, pullSeconds, deadline).also {
-                        if (it != 0 && it != CATALOG_DEFERRED_STATUS) remoteCompletionConfirmed = false
+                        if (!preparedOnly && it != 0 && it != CATALOG_DEFERRED_STATUS) remoteCompletionConfirmed = false
                     }
                 }
             }

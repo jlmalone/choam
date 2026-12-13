@@ -298,6 +298,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
     private val index by argument()
     private val sshConfig by option("--ssh-config", help = "Private OpenSSH configuration for this exchange")
     private val maxSeconds by option("--max-seconds", help = "Time budget for a scheduled pull").long()
+    private val preparedOnly by option("--prepared-only", help = "Retry a staged catalog locally without connecting to its peer").flag()
     private var deadline: Long? = null
 
     private fun checkPullTime() {
@@ -313,7 +314,8 @@ private class PullCatalog : CliktCommand(name = "pull") {
         checkUuid(expectedOrigin)
         checkUuid(expectedRoot)
         val localIndex = Path.of(index)
-        if (deadline != null && resumePreparedActivation(localIndex)) return
+        if ((deadline != null || preparedOnly) && resumePreparedActivation(localIndex)) return
+        if (preparedOnly) throw CliktError("No prepared catalog is ready for local activation.", statusCode = CATALOG_DEFERRED_STATUS)
         val current = readCursor(localIndex, expectedOrigin, expectedRoot)
         val base = "\"\$HOME/.sietch/shared/$expectedRoot"
         val remote = if (current == null) {
@@ -415,12 +417,8 @@ private class PullCatalog : CliktCommand(name = "pull") {
         return bytes
     }
 
-    private fun pageStage(indexPath: Path): Path = indexPath.toAbsolutePath().let {
-        it.resolveSibling(".${it.fileName}.catalog-pages")
-    }
-
     private fun resumePreparedActivation(indexPath: Path): Boolean {
-        val stage = pageStage(indexPath)
+        val stage = catalogPageStage(indexPath)
         val marker = stage.resolve("$expectedRoot.ready.json")
         if (!Files.isDirectory(stage, NOFOLLOW_LINKS) || !Files.isRegularFile(marker, NOFOLLOW_LINKS)) return false
         java.nio.channels.FileChannel.open(stage.resolve("$expectedRoot.lock"),
@@ -459,7 +457,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
 
     private fun pullPages(indexPath: Path, manifest: PagedCatalog, envelope: SnapshotEnvelope, manifestBytes: Int) {
         val manifestDigest = envelope.digest
-        val stage = pageStage(indexPath)
+        val stage = catalogPageStage(indexPath)
         Files.createDirectories(stage)
         require(Files.isDirectory(stage, java.nio.file.LinkOption.NOFOLLOW_LINKS))
         Files.setPosixFilePermissions(stage, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
@@ -510,6 +508,16 @@ private class PullCatalog : CliktCommand(name = "pull") {
             }
         }
     }
+}
+
+private fun catalogPageStage(indexPath: Path): Path = indexPath.toAbsolutePath().let {
+    it.resolveSibling(".${it.fileName}.catalog-pages")
+}
+
+internal fun hasPreparedCatalogActivation(indexPath: Path, root: String): Boolean {
+    checkUuid(root)
+    val stage = catalogPageStage(indexPath)
+    return Files.isDirectory(stage, NOFOLLOW_LINKS) && Files.isRegularFile(stage.resolve("$root.ready.json"), NOFOLLOW_LINKS)
 }
 
 private fun catalogPullDeferred() = CliktError("Catalog pull reached its time budget. Active revision preserved.",
