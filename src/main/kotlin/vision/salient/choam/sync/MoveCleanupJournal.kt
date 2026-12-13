@@ -163,6 +163,7 @@ internal class MoveCleanupJournal(
     fun reconcileInterruptedAbsence(attempt: Attempt): Boolean {
         val path = Path.of(attempt.sourcePath)
         if (!path.isAbsolute || attempt.sourceParentKey == null || attempt.outcome != null) return false
+        val staged = moveCleanupStage(path, attempt.id)
         return connection().use { connection ->
             connection.prepareStatement("""
                 UPDATE move_cleanup_attempts SET outcome = 'ABSENCE_RECONCILED', finished_at = ?
@@ -172,6 +173,7 @@ internal class MoveCleanupJournal(
                 statement.setString(2, attempt.id)
                 statement.setString(3, attempt.sourceParentKey)
                 Files.notExists(path, NOFOLLOW_LINKS) &&
+                    Files.notExists(staged, NOFOLLOW_LINKS) &&
                     moveSourceParentKey(path) == attempt.sourceParentKey && statement.executeUpdate() == 1
             }
         }
@@ -189,8 +191,11 @@ internal class MoveCleanupJournal(
         val digest = fingerprint.sha256 ?: return VerifyResult(false, "Missing cleanup source digest")
         val fileKey = fingerprint.fileKey ?: return VerifyResult(false, "Missing cleanup source identity")
         val attempt = UUID.randomUUID().toString()
+        val source = Path.of(guard.sourcePath).toAbsolutePath()
+        if (source != source.normalize()) return VerifyResult(false, "Cleanup requires a normalized source path")
+        val sourceParentKey = moveSourceParentKey(source)
+            ?: return VerifyResult(false, "Could not establish cleanup parent identity. Source retained.")
         try {
-            val sourceParentKey = moveSourceParentKey(Path.of(guard.sourcePath))
             connection().use { connection ->
                 connection.prepareStatement(
                     """
@@ -224,7 +229,8 @@ internal class MoveCleanupJournal(
             return VerifyResult(false, "Could not persist cleanup authorization. Source retained.")
         }
 
-        val removal = guard.removeVerifiedMoveSource()
+        val staged = moveCleanupStage(source, attempt)
+        val removal = guard.removeVerifiedMoveSource(staged, sourceParentKey)
         try {
             connection().use { connection ->
                 connection.prepareStatement(
@@ -242,6 +248,9 @@ internal class MoveCleanupJournal(
         return removal
     }
 }
+
+internal fun moveCleanupStage(source: Path, attemptId: String): Path =
+    source.toAbsolutePath().normalize().parent.resolve(".choam-move-$attemptId").resolve("source")
 
 internal fun moveSourceParentKey(source: Path): String? {
     val parent = source.toAbsolutePath().normalize().parent ?: return null

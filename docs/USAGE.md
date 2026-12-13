@@ -76,6 +76,12 @@ again and checking that the source is absent in its recorded parent.
 CHOAM records that observed absence separately from a confirmed unlink.
 Replay never removes a source file.
 
+Before removing a verified source, CHOAM stages it in a private
+`.choam-move-<attempt-id>` directory beside the original. It rechecks the
+staged file's identity and digest before unlinking it. A retained staged
+file appears in `choam move-cleanup <attempt-id>`. Registry replay refuses to
+proceed while the original or staged file is present or its absence is unknown.
+
 ### Offline catalog maintenance
 
 `choam offline-catalog maintain /absolute/path/to/maintenance.json` runs the

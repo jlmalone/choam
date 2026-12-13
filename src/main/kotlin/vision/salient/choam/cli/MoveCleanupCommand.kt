@@ -13,6 +13,7 @@ import vision.salient.choam.sync.PostTransferVerifier
 import vision.salient.choam.sync.QueueRunLock
 import vision.salient.choam.sync.SourceFingerprint
 import vision.salient.choam.sync.moveSourceParentKey
+import vision.salient.choam.sync.moveCleanupStage
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -77,6 +78,8 @@ class MoveCleanupCommand : CliktCommand(
         echo("  Verified SHA-256: ${attempt.sourceSha256}")
         echo("  Cleanup authorized: ${attempt.authorizedAt}")
         echo("  Recorded outcome: ${attempt.outcome ?: "PENDING"}")
+        val staged = moveCleanupStage(Path.of(attempt.sourcePath), attempt.id)
+        if (!Files.notExists(staged, NOFOLLOW_LINKS)) echo("  Staged source may remain: $staged")
         attempt.finishedAt?.let { echo("  Outcome recorded: $it") }
         if (applyRegistry) reconcile(journal, attempt)
     }
@@ -85,16 +88,17 @@ class MoveCleanupCommand : CliktCommand(
         val sourceMachine = attempt.registrySourceMachine
             ?: throw CliktError("This attempt has no recorded registry source authority.")
         val source = Path.of(attempt.sourcePath)
+        val staged = moveCleanupStage(source, attempt.id)
         val interrupted = attempt.outcome == null && attempt.finishedAt == null
         val recorded = attempt.outcome in setOf("REMOVAL_CONFIRMED", "ABSENCE_RECONCILED") && attempt.finishedAt != null
         if (!recorded && !(interrupted && source.isAbsolute && attempt.sourceParentKey != null)) {
             throw CliktError("Registry replay requires recorded removal or an interrupted attempt with source parent evidence.")
         }
         fun requireSourceAbsence() {
-            if (!Files.notExists(source, NOFOLLOW_LINKS) ||
+            if (!Files.notExists(source, NOFOLLOW_LINKS) || !Files.notExists(staged, NOFOLLOW_LINKS) ||
                 (attempt.sourceParentKey != null && moveSourceParentKey(source) != attempt.sourceParentKey)
             ) {
-                throw CliktError("Source absence could not be confirmed in the recorded parent directory.")
+                throw CliktError("The original and staged source must both be absent in the recorded parent directory.")
             }
         }
         val config = ConfigResolver.resolve()

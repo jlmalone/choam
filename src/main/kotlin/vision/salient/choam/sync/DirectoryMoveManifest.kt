@@ -26,6 +26,9 @@ internal class DirectoryMoveManifest private constructor(
             val directories = mutableMapOf<Path, BasicFileAttributes>()
             Files.walkFileTree(source, object : SimpleFileVisitor<Path>() {
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    if (dir != source && dir.fileName.toString().startsWith(".choam-move-")) {
+                        throw IOException("Source contains an unresolved MOVE staging directory")
+                    }
                     if (dir != source && (dir.fileName.toString() == ".rsync-partial" ||
                             excluded.matches(source.relativize(dir), directory = true))) {
                         return FileVisitResult.SKIP_SUBTREE

@@ -7,8 +7,10 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.OpenOption
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.time.Instant
 
@@ -24,8 +26,8 @@ private val logger = KotlinLogging.logger {}
  *
  * Safety model: fail-safe but not race-free. Until ecosystem writers respect
  * .choam_lock, the lsof check is best-effort "don't start if already dirty."
- * Deletion is contingent on passing the post-checks. Uncoordinated writers can
- * still race the final path check and unlink.
+ * Cleanup stages the source under a private name before revalidating and
+ * unlinking it. This keeps a replaced path recoverable.
  */
 class SourceGuard private constructor(
     val sourcePath: String,
@@ -312,37 +314,60 @@ class SourceGuard private constructor(
     }
 
     /** Remove the guarded file only after the caller verifies the destination fingerprint. */
-    internal fun removeVerifiedMoveSource(): VerifyResult {
+    internal fun removeVerifiedMoveSource(staged: Path, parentKey: String): VerifyResult {
         if (mode != TransferMode.MOVE || fingerprint.sha256 == null || fingerprint.fileKey == null) {
             return VerifyResult(false, "Source lacks a guarded regular-file digest")
         }
-        val path = Path.of(sourcePath)
+        val path = Path.of(sourcePath).toAbsolutePath().normalize()
         if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) {
             return VerifyResult(false, "Source is no longer a regular file")
         }
-        val current = runCatching { captureMoveFingerprint(path) }.getOrNull()
-        if (current != fingerprint) {
-            return VerifyResult(false, "Source identity, change time or contents changed before cleanup")
-        }
         val quiescence = verifySqliteMoveQuiescent()
         if (!quiescence.passed) return quiescence
-        if (isSqlite(sourcePath) && listOf("-wal", "-shm", "-journal").any {
-                !Files.notExists(Path.of(sourcePath + it), NOFOLLOW_LINKS)
-            }
-        ) {
+        if (!sqliteSidecarsAbsent()) {
             return VerifyResult(false, "SQLite sidecars are present or could not be ruled out")
         }
-        if (runCatching { moveIdentity(path) }.getOrNull() != fingerprint.copy(sha256 = null)) {
+        if (moveSourceParentKey(path) != parentKey ||
+            runCatching { moveIdentity(path) }.getOrNull() != fingerprint.copy(sha256 = null)) {
             return VerifyResult(false, "Source identity or metadata changed before cleanup")
         }
+        var stageParentKey: String? = null
         return try {
-            Files.delete(path)
-            if (Files.notExists(path, NOFOLLOW_LINKS)) VerifyResult(true, "Guarded source removed")
-            else VerifyResult(false, "Source removal could not be confirmed")
-        } catch (e: IOException) {
-            VerifyResult(false, "Source removal failed: ${e.message}")
+            Files.createDirectory(staged.parent, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+            stageParentKey = moveSourceParentKey(staged)
+            if (stageParentKey == null || moveSourceParentKey(path) != parentKey) {
+                return VerifyResult(false, "Source or staging parent could not be confirmed")
+            }
+            Files.move(path, staged, ATOMIC_MOVE)
+            val actual = captureMoveFingerprint(staged)
+            // Rename can change ctime. The staged object must retain the original inode and bytes.
+            if (actual.copy(changeTime = fingerprint.changeTime) != fingerprint) {
+                return VerifyResult(false, "Staged file differs from the verified source. Retained at $staged")
+            }
+            checkLsof(listOf(staged.toString()), "Before deleting staged MOVE source")
+            if (!sqliteSidecarsAbsent() || moveSourceParentKey(path) != parentKey ||
+                moveSourceParentKey(staged) != stageParentKey ||
+                !Files.notExists(path, NOFOLLOW_LINKS) || moveIdentity(staged) != actual.copy(sha256 = null)) {
+                return VerifyResult(false, "Source or staged file changed. Retained at $staged")
+            }
+            Files.delete(staged)
+            if (Files.notExists(path, NOFOLLOW_LINKS) && Files.notExists(staged, NOFOLLOW_LINKS)) {
+                VerifyResult(true, "Guarded source removed")
+            } else VerifyResult(false, "Source removal could not be confirmed")
+        } catch (e: Exception) {
+            VerifyResult(false, "Source cleanup stopped; inspect the original and $staged (${e.message})")
+        } finally {
+            if (stageParentKey != null && moveSourceParentKey(staged) == stageParentKey &&
+                Files.notExists(staged, NOFOLLOW_LINKS)) {
+                runCatching { Files.delete(staged.parent) }
+            }
         }
     }
+
+    private fun sqliteSidecarsAbsent(): Boolean =
+        !isSqlite(sourcePath) || listOf("-wal", "-shm", "-journal").all {
+            Files.notExists(Path.of(sourcePath + it), NOFOLLOW_LINKS)
+        }
 
     private fun verifyDirectoryUnchanged(dir: File): VerifyResult {
         // Re-compute directory fingerprint and compare
