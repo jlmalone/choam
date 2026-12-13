@@ -1342,7 +1342,7 @@ private fun activateVerifiedPages(
     indexPath: Path, manifest: PagedCatalog, digest: String, preparedIndex: Path,
     deadline: Long?, checkTime: () -> Unit, beforeCommit: (Connection) -> Unit,
 ) {
-    val delta = comparePreparedCatalog(indexPath, preparedIndex, manifest, digest, checkTime)
+    val delta = comparePreparedCatalog(indexPath, preparedIndex, manifest, digest, deadline, checkTime)
     if (delta != null) activateDelta(indexPath, delta, deadline, beforeCommit)
     else activateSnapshot(indexPath, manifest.header(), digest,
         expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size,
@@ -1350,7 +1350,8 @@ private fun activateVerifiedPages(
 }
 
 private fun comparePreparedCatalog(
-    indexPath: Path, preparedIndex: Path, manifest: PagedCatalog, digest: String, checkTime: () -> Unit,
+    indexPath: Path, preparedIndex: Path, manifest: PagedCatalog, digest: String,
+    deadline: Long?, checkTime: () -> Unit,
 ): CatalogDelta? {
     checkTime()
     val base = readCursor(indexPath, manifest.origin, manifest.root) ?: return null
@@ -1405,11 +1406,11 @@ private fun comparePreparedCatalog(
         }
         if (stored == null) db.createStatement().use { it.executeUpdate("DELETE FROM prepared_changes") }
         var progress = stored ?: CatalogComparison(ComparisonPhase.UPSERTS, "", 0)
-        repeat(8) {
-            if (progress.phase == ComparisonPhase.UPSERTS || progress.phase == ComparisonPhase.REMOVALS) {
-                checkTime()
-                progress = compareCatalogBatch(db, manifest, progress)
-            }
+        for (batch in 0 until 8) {
+            if (progress.phase == ComparisonPhase.READY || progress.phase == ComparisonPhase.FULL_MERGE) break
+            // Keep completed batches when the remaining time cannot admit another one.
+            if (deadline != null && System.nanoTime() - deadline >= 0) break
+            progress = compareCatalogBatch(db, manifest, progress)
         }
         db.prepareStatement("INSERT OR REPLACE INTO prepared_comparison VALUES (1,?,?,?,?,?,?)").use {
             it.setLong(1, base.revision)
