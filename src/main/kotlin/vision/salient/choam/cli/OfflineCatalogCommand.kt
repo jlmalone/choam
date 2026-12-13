@@ -12,6 +12,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import org.sqlite.ProgressHandler
 import vision.salient.sietch.core.ObservationSummary
+import vision.salient.sietch.core.ObservationSourceKind
 import vision.salient.sietch.core.PublishedObservationValidation
 import vision.salient.sietch.core.readPublishedObservationValidation
 import java.nio.file.Files
@@ -261,6 +262,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
 
 private fun recordCatalogFreshness(path: Path, receipt: CatalogScanReceipt, validatedAt: Instant, peer: Boolean) {
     DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
+        db.autoCommit = false
         db.createStatement().use { statement ->
             statement.execute("PRAGMA busy_timeout=3000")
             statement.executeUpdate("""
@@ -268,6 +270,13 @@ private fun recordCatalogFreshness(path: Path, receipt: CatalogScanReceipt, vali
                     origin TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL,
                     recorded_at TEXT NOT NULL, digest TEXT NOT NULL,
                     peer INTEGER NOT NULL CHECK(peer IN (0, 1)), validated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(origin, root, peer)
+                )
+            """.trimIndent())
+            statement.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS offline_scan_snapshot_kinds (
+                    origin TEXT NOT NULL, root TEXT NOT NULL, peer INTEGER NOT NULL,
+                    digest TEXT NOT NULL, validated_at_ms INTEGER NOT NULL, snapshot_kind TEXT NOT NULL,
                     PRIMARY KEY(origin, root, peer)
                 )
             """.trimIndent())
@@ -293,6 +302,25 @@ private fun recordCatalogFreshness(path: Path, receipt: CatalogScanReceipt, vali
             it.setString(7, receipt.digest)
             it.executeUpdate()
         }
+        val snapshotKind = ObservationSourceKind.entries.firstOrNull { it.name == receipt.snapshotKind }
+        if (snapshotKind != null) {
+            db.prepareStatement("""
+                INSERT INTO offline_scan_snapshot_kinds(origin, root, peer, digest, validated_at_ms, snapshot_kind)
+                SELECT origin, root, peer, digest, validated_at_ms, ? FROM offline_scan_receipts
+                WHERE origin=? AND root=? AND peer=? AND digest=? AND validated_at_ms=?
+                ON CONFLICT(origin, root, peer) DO UPDATE SET digest=excluded.digest,
+                    validated_at_ms=excluded.validated_at_ms, snapshot_kind=excluded.snapshot_kind
+            """.trimIndent()).use {
+                it.setString(1, snapshotKind.name)
+                it.setString(2, receipt.origin)
+                it.setString(3, receipt.root)
+                it.setInt(4, if (peer) 1 else 0)
+                it.setString(5, receipt.digest)
+                it.setLong(6, validatedAt.toEpochMilli())
+                it.executeUpdate()
+            }
+        }
+        db.commit()
     }
 }
 
