@@ -285,7 +285,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                             readPublishedPagedDelta(directory, header, existingDigest, active)
                         } else null
                         if (replay != null) {
-                            activateDelta(localIndex, replay)
+                            activateDelta(localIndex, replay, deadline)
                         } else if (previousPages != null) {
                             activateLocalPages(localIndex, directory, previousPages, existingDigest, scanReceipt(existingDigest))
                         } else {
@@ -344,7 +344,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     if (incremental != null && readCursor(localIndex, header.origin, header.root) ==
                         CatalogCursor(incremental.baseRevision, incremental.baseDigest, false)
                     ) {
-                        activateDelta(localIndex, incremental)
+                        activateDelta(localIndex, incremental, deadline)
                     } else {
                         activateLocalPages(localIndex, directory, manifest, pagedDigest, scanReceipt(pagedDigest))
                     }
@@ -368,7 +368,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 prunePublishedPages(directory, snapshot.root, publishedEnvelope, null)
                 val localIndex = Path.of(index)
                 if (delta != null && readCursor(localIndex, snapshot.origin, snapshot.root)?.revision == delta.baseRevision) {
-                    val changed = activateDelta(localIndex, delta)
+                    val changed = activateDelta(localIndex, delta, deadline)
                     echo("Changed $changed local locations")
                 } else {
                     activateSnapshot(localIndex, snapshot, digest(payload))
@@ -529,7 +529,7 @@ private class PullCatalog : CliktCommand(name = "pull") {
         if (envelope.format == 2) {
             val delta = Json.decodeFromString<CatalogDelta>(envelope.payload)
             require(delta.origin == expectedOrigin && delta.root == expectedRoot) { "Delta outside enrolled scope" }
-            val rowsChanged = activateDelta(localIndex, delta)
+            val rowsChanged = activateDelta(localIndex, delta, deadline)
             echo("Local index at revision ${delta.revision}, received $receivedBytes bytes, changed $rowsChanged locations")
             return false
         }
@@ -1382,9 +1382,9 @@ private fun readCursor(path: Path, origin: String, root: String): CatalogCursor?
     }
 }
 
-private enum class ComparisonPhase { UPSERTS, REMOVALS, READY, FULL_MERGE }
+private enum class ComparisonPhase { UPSERTS, REMOVALS, READY }
 
-private data class CatalogComparison(val phase: ComparisonPhase, val after: String, val bytes: Long)
+private data class CatalogComparison(val phase: ComparisonPhase, val after: String)
 
 private fun hasCompletePreparedRows(db: Connection, manifest: PagedCatalog, digest: String): Boolean =
     db.createStatement().use { statement ->
@@ -1407,17 +1407,16 @@ private fun activateVerifiedPages(
     indexPath: Path, manifest: PagedCatalog, digest: String, preparedIndex: Path,
     deadline: Long?, checkTime: () -> Unit, beforeCommit: (Connection) -> Unit,
 ) {
-    val delta = comparePreparedCatalog(indexPath, preparedIndex, manifest, digest, deadline, checkTime)
-    if (delta != null) activateDelta(indexPath, delta, deadline, beforeCommit)
-    else activateSnapshot(indexPath, manifest.header(), digest,
+    val comparisonBase = comparePreparedCatalog(indexPath, preparedIndex, manifest, digest, deadline, checkTime)
+    activateSnapshot(indexPath, manifest.header(), digest,
         expectedCount = manifest.count, preparedIndex = preparedIndex, expectedPages = manifest.pages.size,
-        deadline = deadline, beforeCommit = beforeCommit)
+        deadline = deadline, comparisonBase = comparisonBase, beforeCommit = beforeCommit)
 }
 
 private fun comparePreparedCatalog(
     indexPath: Path, preparedIndex: Path, manifest: PagedCatalog, digest: String,
     deadline: Long?, checkTime: () -> Unit,
-): CatalogDelta? {
+): CatalogCursor? {
     checkTime()
     val base = readCursor(indexPath, manifest.origin, manifest.root) ?: return null
     if (base.withdrawn || base.revision >= manifest.revision) return null
@@ -1432,7 +1431,7 @@ private fun comparePreparedCatalog(
             it.execute("""
                 CREATE TABLE IF NOT EXISTS prepared_comparison (
                     id INTEGER PRIMARY KEY, base_revision INTEGER, base_digest TEXT, target_digest TEXT,
-                    phase TEXT, after_path TEXT, change_bytes INTEGER
+                    phase TEXT, after_path TEXT
                 )
             """.trimIndent())
             it.execute("CREATE TABLE IF NOT EXISTS prepared_changes (path TEXT PRIMARY KEY, removed INTEGER NOT NULL)")
@@ -1441,55 +1440,41 @@ private fun comparePreparedCatalog(
         if (cursor(db, manifest.origin, manifest.root, attached = true) != base) throw catalogPullDeferred()
         if (!hasCompletePreparedRows(db, manifest, digest)) return@use null
         val stored = db.prepareStatement("""
-            SELECT phase, after_path, change_bytes FROM prepared_comparison
-            WHERE id=1 AND base_revision=? AND base_digest=? AND target_digest=?
+            SELECT phase, after_path FROM prepared_comparison
+            WHERE id=1 AND base_revision=? AND base_digest=? AND target_digest=? AND phase<>'FULL_MERGE'
         """.trimIndent()).use {
             it.setLong(1, base.revision)
             it.setString(2, base.digest)
             it.setString(3, digest)
             it.executeQuery().use { row ->
-                if (row.next()) CatalogComparison(ComparisonPhase.valueOf(row.getString(1)), row.getString(2), row.getLong(3)) else null
+                if (row.next()) CatalogComparison(ComparisonPhase.valueOf(row.getString(1)), row.getString(2)) else null
             }
         }
         if (stored == null) db.createStatement().use { it.executeUpdate("DELETE FROM prepared_changes") }
-        var progress = stored ?: CatalogComparison(ComparisonPhase.UPSERTS, "", 0)
+        var progress = stored ?: CatalogComparison(ComparisonPhase.UPSERTS, "")
         for (batch in 0 until 8) {
-            if (progress.phase == ComparisonPhase.READY || progress.phase == ComparisonPhase.FULL_MERGE) break
+            if (progress.phase == ComparisonPhase.READY) break
             // Keep completed batches when the remaining time cannot admit another one.
             if (deadline != null && System.nanoTime() - deadline >= 0) break
             progress = compareCatalogBatch(db, manifest, progress)
         }
-        db.prepareStatement("INSERT OR REPLACE INTO prepared_comparison VALUES (1,?,?,?,?,?,?)").use {
+        db.prepareStatement("""
+            INSERT OR REPLACE INTO prepared_comparison (id, base_revision, base_digest, target_digest, phase, after_path)
+            VALUES (1,?,?,?,?,?)
+        """.trimIndent()).use {
             it.setLong(1, base.revision)
             it.setString(2, base.digest)
             it.setString(3, digest)
             it.setString(4, progress.phase.name)
             it.setString(5, progress.after)
-            it.setLong(6, progress.bytes)
             it.executeUpdate()
         }
         db.commit()
         if (progress.phase == ComparisonPhase.UPSERTS || progress.phase == ComparisonPhase.REMOVALS) throw CliktError(
             "Catalog comparison is still in progress. Active revision preserved.", statusCode = CATALOG_DEFERRED_STATUS,
         )
-        if (progress.phase == ComparisonPhase.FULL_MERGE) return@use null
-        val removed = mutableListOf<String>()
-        val changed = mutableListOf<SharedLocation>()
-        db.createStatement().use { statement ->
-            statement.executeQuery("""
-                SELECT c.path, c.removed, p.sha256, p.size, p.verified_at
-                FROM prepared_changes c LEFT JOIN incoming_locations p ON p.path=c.path ORDER BY c.path
-            """.trimIndent()).use { rows ->
-                while (rows.next()) {
-                    val path = rows.getString(1)
-                    if (rows.getInt(2) != 0) removed.add(path)
-                    else changed.add(SharedLocation(path, rows.getString(3), rows.getLong(4), rows.getString(5)))
-                }
-            }
-        }
         checkTime()
-        CatalogDelta(manifest.origin, manifest.root, base.revision, base.digest, manifest.revision,
-            digest, manifest.observedAt, false, removed, changed)
+        base
     }
 }
 
@@ -1506,7 +1491,6 @@ private fun compareCatalogBatch(db: Connection, manifest: PagedCatalog, progress
         WHERE p.path>? ORDER BY p.path LIMIT 512
     """
     var lastPath = progress.after
-    var bytes = progress.bytes
     var rowsRead = 0
     db.prepareStatement(query).use { queryStatement ->
         queryStatement.setString(1, manifest.origin)
@@ -1518,9 +1502,6 @@ private fun compareCatalogBatch(db: Connection, manifest: PagedCatalog, progress
                     rowsRead++
                     lastPath = rows.getString(1)
                     if (rows.getInt(2) == 0) continue
-                    // Include fixed metadata and cap the number of changed rows as well as path bytes.
-                    bytes += 256 + lastPath.encodeToByteArray().size
-                    if (bytes > 1024 * 1024) return CatalogComparison(ComparisonPhase.FULL_MERGE, "", bytes)
                     insert.setString(1, lastPath)
                     insert.setInt(2, if (removing) 1 else 0)
                     insert.executeUpdate()
@@ -1529,13 +1510,11 @@ private fun compareCatalogBatch(db: Connection, manifest: PagedCatalog, progress
         }
     }
     val next = if (removing) ComparisonPhase.READY else ComparisonPhase.REMOVALS
-    return if (rowsRead < 512) CatalogComparison(next, "", bytes)
-    else CatalogComparison(progress.phase, lastPath, bytes)
+    return if (rowsRead < 512) CatalogComparison(next, "")
+    else CatalogComparison(progress.phase, lastPath)
 }
 
-private fun activateDelta(
-    path: Path, delta: CatalogDelta, deadline: Long? = null, beforeCommit: (Connection) -> Unit = {},
-): Int {
+private fun activateDelta(path: Path, delta: CatalogDelta, deadline: Long?): Int {
     validate(SharedCatalog(delta.origin, delta.root, delta.revision, delta.observedAt, delta.withdrawn, delta.changed))
     require(delta.baseRevision > 0 && delta.revision > delta.baseRevision &&
         delta.baseDigest.matches(sha256Pattern) && delta.snapshotDigest.matches(sha256Pattern))
@@ -1564,7 +1543,6 @@ private fun activateDelta(
                 applyLocationChanges(db, delta)
             }
             ensurePathSearchIndex(db)
-            beforeCommit(db)
             if (expired()) throw catalogPullDeferred()
             db.createStatement().use { it.execute("COMMIT") }
             changed
@@ -1719,6 +1697,7 @@ private fun activateSnapshot(
     preparedIndex: Path? = null,
     expectedPages: Int = 0,
     deadline: Long? = null,
+    comparisonBase: CatalogCursor? = null,
     beforeCommit: (Connection) -> Unit = {},
 ) {
     fun expired() = deadline?.let { System.nanoTime() - it >= 0 } == true
@@ -1762,6 +1741,18 @@ private fun activateSnapshot(
                 if (expired()) throw catalogPullDeferred()
                 db.createStatement().use { it.execute("COMMIT") }
                 return
+            }
+            if (comparisonBase != null) {
+                if (cursor(db, snapshot.origin, snapshot.root) != comparisonBase) throw catalogPullDeferred()
+                db.prepareStatement("""
+                    SELECT 1 FROM prepared.prepared_comparison
+                    WHERE id=1 AND base_revision=? AND base_digest=? AND target_digest=? AND phase='READY'
+                """.trimIndent()).use {
+                    it.setLong(1, comparisonBase.revision)
+                    it.setString(2, comparisonBase.digest)
+                    it.setString(3, digest)
+                    it.executeQuery().use { rows -> require(rows.next()) { "Prepared comparison does not match its base" } }
+                }
             }
             if (preparedIndex == null) {
                 db.createStatement().use { statement ->
@@ -1807,17 +1798,28 @@ private fun activateSnapshot(
                     statement.execute("CREATE TEMP VIEW incoming_locations AS SELECT path, sha256, size, verified_at FROM prepared.incoming_locations")
                 }
             }
-            db.prepareStatement("""
-                DELETE FROM offline_locations WHERE origin=? AND root=?
-                  AND NOT EXISTS (SELECT 1 FROM incoming_locations WHERE incoming_locations.path=offline_locations.path)
-            """.trimIndent()).use {
+            val removalFilter = if (comparisonBase != null) {
+                "path IN (SELECT path FROM prepared.prepared_changes WHERE removed=1)"
+            } else {
+                "NOT EXISTS (SELECT 1 FROM incoming_locations WHERE incoming_locations.path=offline_locations.path)"
+            }
+            db.prepareStatement("DELETE FROM offline_locations WHERE origin=? AND root=? AND $removalFilter").use {
                 it.setString(1, snapshot.origin)
                 it.setString(2, snapshot.root)
                 it.executeUpdate()
             }
+            val upserts = if (comparisonBase != null) {
+                """
+                    SELECT ?, ?, i.path, i.sha256, i.size, i.verified_at
+                    FROM prepared.prepared_changes c CROSS JOIN incoming_locations i
+                    WHERE c.removed=0 AND i.path=c.path
+                """.trimIndent()
+            } else {
+                "SELECT ?, ?, path, sha256, size, verified_at FROM incoming_locations WHERE 1"
+            }
             db.prepareStatement("""
                 INSERT INTO offline_locations(origin, root, path, sha256, size, verified_at)
-                SELECT ?, ?, path, sha256, size, verified_at FROM incoming_locations WHERE 1
+                $upserts
                 ON CONFLICT(origin, root, path) DO UPDATE SET
                     sha256=excluded.sha256, size=excluded.size, verified_at=excluded.verified_at
                 WHERE offline_locations.sha256 <> excluded.sha256
