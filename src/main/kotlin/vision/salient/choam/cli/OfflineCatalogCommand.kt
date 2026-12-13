@@ -549,7 +549,11 @@ private fun prepareCatalogPages(
     return DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { db ->
         db.createStatement().use { statement ->
             statement.executeUpdate("CREATE TABLE IF NOT EXISTS prepared_catalog (id INTEGER PRIMARY KEY, digest TEXT NOT NULL, pages INTEGER NOT NULL, last_path TEXT)")
-            statement.executeUpdate("CREATE TABLE IF NOT EXISTS prepared_row_count (id INTEGER PRIMARY KEY, rows INTEGER NOT NULL)")
+            statement.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS prepared_row_checkpoint (
+                    id INTEGER PRIMARY KEY, pages INTEGER NOT NULL, rows INTEGER NOT NULL
+                )
+            """.trimIndent())
             statement.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS incoming_locations (
                     path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL, verified_at TEXT NOT NULL
@@ -567,11 +571,16 @@ private fun prepareCatalogPages(
         }
         var pages = checkpoint?.first ?: 0
         var lastPath = checkpoint?.second
-        var preparedRows = db.createStatement().use { statement ->
-            statement.executeQuery("""
-                SELECT COALESCE((SELECT rows FROM prepared_row_count WHERE id=1),
+        // Older versions can advance the page cursor without updating the row checkpoint.
+        var preparedRows = db.prepareStatement("""
+                SELECT COALESCE((SELECT rows FROM prepared_row_checkpoint WHERE id=1 AND pages=?),
                                 (SELECT COUNT(*) FROM incoming_locations))
-            """.trimIndent()).use { row -> check(row.next()); row.getLong(1) }
+        """.trimIndent()).use { statement ->
+            statement.setInt(1, pages)
+            statement.executeQuery().use { row ->
+                check(row.next())
+                row.getLong(1)
+            }
         }
         require(preparedRows == manifest.pages.asSequence().take(pages).sumOf { it.entries.toLong() }) {
             "Prepared catalog row count does not match its page cursor"
@@ -613,8 +622,9 @@ private fun prepareCatalogPages(
                 check(it.executeUpdate() == 1)
             }
             preparedRows += entries.size
-            db.prepareStatement("INSERT OR REPLACE INTO prepared_row_count VALUES (1, ?)").use {
-                it.setLong(1, preparedRows)
+            db.prepareStatement("INSERT OR REPLACE INTO prepared_row_checkpoint VALUES (1, ?, ?)").use {
+                it.setInt(1, pages)
+                it.setLong(2, preparedRows)
                 check(it.executeUpdate() == 1)
             }
             db.commit()
@@ -1060,10 +1070,11 @@ private fun activateSnapshot(
             } else {
                 db.createStatement().use { statement ->
                     val hasRecordedCount = statement.executeQuery(
-                        "SELECT 1 FROM prepared.sqlite_master WHERE type='table' AND name='prepared_row_count'",
+                        "SELECT 1 FROM prepared.sqlite_master WHERE type='table' AND name='prepared_row_checkpoint'",
                     ).use { it.next() }
                     val count = if (hasRecordedCount) """
-                        COALESCE((SELECT rows FROM prepared.prepared_row_count WHERE id=1),
+                        COALESCE((SELECT rows FROM prepared.prepared_row_checkpoint
+                                  WHERE id=1 AND pages=prepared_catalog.pages),
                                  (SELECT COUNT(*) FROM prepared.incoming_locations))
                     """.trimIndent() else "(SELECT COUNT(*) FROM prepared.incoming_locations)"
                     statement.executeQuery("SELECT digest, pages, $count FROM prepared.prepared_catalog WHERE id=1").use {
