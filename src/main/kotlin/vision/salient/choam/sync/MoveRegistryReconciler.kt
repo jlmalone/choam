@@ -1,13 +1,17 @@
 package vision.salient.choam.sync
 
+import vision.salient.sietch.core.ipfs.RawCid
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
+import java.util.HexFormat
 
-/** Reconcile one exact, verified SHA-256 location in the existing unified registry. */
+/** Reconcile only registry identities established by the verified whole-file digest. */
 internal object MoveRegistryReconciler {
+    private val digestFormat = Regex("[0-9a-f]{64}")
+
     fun reconcile(
         registry: Path,
         sourceMachine: String,
@@ -20,116 +24,82 @@ internal object MoveRegistryReconciler {
             return VerifyResult(false, "Source and destination refer to the same registry location")
         }
         if (Files.notExists(registry, NOFOLLOW_LINKS)) return VerifyResult(true, "No unified registry")
-        val digest = fingerprint.sha256 ?: return VerifyResult(false, "Registry requires a verified source digest")
-        val cid = "sha256:$digest"
+        val digest = fingerprint.sha256?.takeIf(digestFormat::matches)
+            ?: return VerifyResult(false, "Registry requires a verified SHA-256 digest")
+        val sha256 = "sha256:$digest"
+        val rawCid = RawCid.fromSha256(HexFormat.of().parseHex(digest))
         val source = Path.of(sourcePath)
         val database = "jdbc:sqlite:${registry.toAbsolutePath().toUri()}?mode=rw"
         return try {
             DriverManager.getConnection(database).use { connection ->
                 connection.createStatement().use { it.execute("PRAGMA busy_timeout=5000") }
                 connection.autoCommit = false
-                connection.prepareStatement(
-                    """
-                    INSERT OR IGNORE INTO content_locations
+                if (!Files.notExists(source, NOFOLLOW_LINKS)) {
+                    return VerifyResult(false, "Source absence could not be established")
+                }
+
+                // A different CID or a conflicting size must be reconciled independently.
+                val destinationConflict = connection.prepareStatement("""
+                    SELECT 1 FROM content_locations
+                    WHERE machine_name = ? AND file_path = ?
+                      AND (cid NOT IN (?, ?) OR (file_size IS NOT NULL AND file_size <> ?))
+                    LIMIT 1
+                """.trimIndent()).use { statement ->
+                    statement.setString(1, destinationMachine)
+                    statement.setString(2, destinationPath)
+                    statement.setString(3, sha256)
+                    statement.setString(4, rawCid)
+                    statement.setLong(5, fingerprint.size)
+                    statement.executeQuery().use { it.next() }
+                }
+                if (destinationConflict) return VerifyResult(false, "Destination registry location has conflicting evidence")
+
+                val copied = connection.prepareStatement("""
+                    INSERT INTO content_locations
                         (cid, machine_name, file_path, file_size, verified_at, registered_at, last_synced_at)
                     SELECT cid, ?, ?, ?, datetime('now'), registered_at, datetime('now')
                     FROM content_locations
-                    WHERE machine_name = ? AND file_path = ? AND cid = ?
+                    WHERE machine_name = ? AND file_path = ? AND cid IN (?, ?)
                       AND (file_size IS NULL OR file_size = ?)
-                      AND NOT EXISTS (
-                          SELECT 1 FROM content_locations
-                          WHERE machine_name = ? AND file_path = ? AND
-                            (cid <> ? OR (file_size IS NOT NULL AND file_size <> ?))
-                      )
-                    """.trimIndent()
-                ).use { statement ->
+                    ON CONFLICT(cid, machine_name, file_path) DO UPDATE SET
+                        file_size = excluded.file_size, verified_at = excluded.verified_at,
+                        last_synced_at = excluded.last_synced_at
+                """.trimIndent()).use { statement ->
                     statement.setString(1, destinationMachine)
                     statement.setString(2, destinationPath)
                     statement.setLong(3, fingerprint.size)
                     statement.setString(4, sourceMachine)
                     statement.setString(5, sourcePath)
-                    statement.setString(6, cid)
-                    statement.setLong(7, fingerprint.size)
-                    statement.setString(8, destinationMachine)
-                    statement.setString(9, destinationPath)
-                    statement.setString(10, cid)
-                    statement.setLong(11, fingerprint.size)
+                    statement.setString(6, sha256)
+                    statement.setString(7, rawCid)
+                    statement.setLong(8, fingerprint.size)
                     statement.executeUpdate()
                 }
-                val removed = connection.prepareStatement(
-                    """
+                val removed = connection.prepareStatement("""
                     DELETE FROM content_locations
-                    WHERE machine_name = ? AND file_path = ? AND cid = ?
+                    WHERE machine_name = ? AND file_path = ? AND cid IN (?, ?)
                       AND (file_size IS NULL OR file_size = ?)
-                      AND EXISTS (
-                          SELECT 1 FROM content_locations
-                          WHERE machine_name = ? AND file_path = ? AND cid = ?
-                            AND (file_size IS NULL OR file_size = ?)
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM content_locations
-                          WHERE machine_name = ? AND file_path = ? AND
-                            (cid <> ? OR (file_size IS NOT NULL AND file_size <> ?))
-                      )
-                    """.trimIndent()
-                ).use { statement ->
+                """.trimIndent()).use { statement ->
                     statement.setString(1, sourceMachine)
                     statement.setString(2, sourcePath)
-                    statement.setString(3, cid)
-                    statement.setLong(4, fingerprint.size)
-                    statement.setString(5, destinationMachine)
-                    statement.setString(6, destinationPath)
-                    statement.setString(7, cid)
-                    statement.setLong(8, fingerprint.size)
-                    statement.setString(9, destinationMachine)
-                    statement.setString(10, destinationPath)
-                    statement.setString(11, cid)
-                    statement.setLong(12, fingerprint.size)
-                    if (Files.notExists(source, NOFOLLOW_LINKS)) statement.executeUpdate() else 0
+                    statement.setString(3, sha256)
+                    statement.setString(4, rawCid)
+                    statement.setLong(5, fingerprint.size)
+                    statement.executeUpdate()
                 }
-                if (removed == 1 && Files.notExists(source, NOFOLLOW_LINKS)) {
-                    val remaining = hasSourceLocations(connection, sourceMachine, sourcePath)
-                    if (!Files.notExists(source, NOFOLLOW_LINKS)) {
-                        connection.rollback()
-                        return VerifyResult(false, "Source reappeared during registry reconciliation")
-                    }
-                    connection.commit()
-                    if (remaining) {
-                        VerifyResult(false, "SHA-256 location reconciled; other source registry locations require evidence")
-                    } else VerifyResult(true, "Exact SHA-256 registry location reconciled")
-                } else {
+                check(removed == copied) { "Registry copy and cleanup row counts differ" }
+                val sourceRemains = hasLocation(connection, sourceMachine, sourcePath)
+                val destinationExists = copied > 0 || hasLocation(connection, destinationMachine, destinationPath)
+                if (!Files.notExists(source, NOFOLLOW_LINKS)) {
                     connection.rollback()
-                    val alreadyReconciled = connection.prepareStatement(
-                        """
-                        SELECT 1 WHERE NOT EXISTS (
-                            SELECT 1 FROM content_locations WHERE machine_name = ? AND file_path = ? AND cid = ?
-                        ) AND EXISTS (
-                            SELECT 1 FROM content_locations WHERE machine_name = ? AND file_path = ? AND cid = ?
-                              AND (file_size IS NULL OR file_size = ?)
-                        ) AND NOT EXISTS (
-                            SELECT 1 FROM content_locations WHERE machine_name = ? AND file_path = ?
-                              AND (cid <> ? OR (file_size IS NOT NULL AND file_size <> ?))
-                        )
-                        """.trimIndent()
-                    ).use { statement ->
-                        statement.setString(1, sourceMachine)
-                        statement.setString(2, sourcePath)
-                        statement.setString(3, cid)
-                        statement.setString(4, destinationMachine)
-                        statement.setString(5, destinationPath)
-                        statement.setString(6, cid)
-                        statement.setLong(7, fingerprint.size)
-                        statement.setString(8, destinationMachine)
-                        statement.setString(9, destinationPath)
-                        statement.setString(10, cid)
-                        statement.setLong(11, fingerprint.size)
-                        statement.executeQuery().use { it.next() }
-                    }
-                    if (alreadyReconciled && Files.notExists(source, NOFOLLOW_LINKS)) {
-                        if (hasSourceLocations(connection, sourceMachine, sourcePath)) {
-                            VerifyResult(false, "SHA-256 location already reconciled; other source registry locations require evidence")
-                        } else VerifyResult(true, "Exact SHA-256 registry location already reconciled")
-                    } else VerifyResult(false, "No unambiguous SHA-256 registry change was established")
+                    return VerifyResult(false, "Source reappeared during registry reconciliation")
+                }
+                connection.commit()
+                when {
+                    sourceRemains -> VerifyResult(false, "Other source registry locations require independent evidence")
+                    !destinationExists -> VerifyResult(false, "No verified registry location was found")
+                    copied == 0 -> VerifyResult(true, "Verified registry locations already reconciled")
+                    else -> VerifyResult(true, "Verified registry locations reconciled")
                 }
             }
         } catch (_: Exception) {
@@ -137,7 +107,7 @@ internal object MoveRegistryReconciler {
         }
     }
 
-    private fun hasSourceLocations(connection: Connection, machine: String, path: String): Boolean =
+    private fun hasLocation(connection: Connection, machine: String, path: String): Boolean =
         connection.prepareStatement(
             "SELECT 1 FROM content_locations WHERE machine_name = ? AND file_path = ? LIMIT 1"
         ).use { statement ->

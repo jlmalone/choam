@@ -61,6 +61,11 @@ Run queue processing with a version that supports scoped MOVE claims.
 The SQLite queue refuses an older worker's claim on a filtered entry,
 which may defer entries behind it until the worker is upgraded.
 
+Registry reconciliation can prove a `sha256:<digest>` location and the
+canonical base32 raw CIDv1 derived from the same full-file SHA-256.
+UnixFS and other identifiers require separate evidence. Their rows are
+retained and reported as unresolved.
+
 ### Offline catalog maintenance
 
 `choam offline-catalog maintain /absolute/path/to/maintenance.json` runs the
