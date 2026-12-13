@@ -76,7 +76,7 @@ not queue a transfer or authorize cleanup. Source capture is limited to
 100,000 entries and a five-minute deadline.
 
 Add `--plan-catalog <private-mapping.json>` for historical copy evidence
-in the schema 3 plan. The JSON mapping contains `index` (absolute path
+in the MOVE plan. The JSON mapping contains `index` (absolute path
 to the local offline index), `sourcePhysicalDevice` (the UUID for the
 physical device holding the source filesystem), and `physicalDevices` (up
 to 256 entries with `origin`, `root`, and `physicalDevice` UUIDs). Use the
@@ -88,6 +88,20 @@ and 256 locations per pair, in up to five seconds of the overall planning
 budget between database operations. Incomplete lookups are counted separately.
 Results depend on the mapping and published digests. They do not establish
 accessibility, current content integrity, or permission to reclaim space.
+
+`choam reclaim-plan --from <source> --to <destination> --target-bytes <bytes> <repository> …`
+uses the same read-only checks to rank up to eight selected repositories
+within a shared five-minute budget. It ranks a fully verified destination
+ahead of proposals requiring transfer, then uses candidate allocation to
+order proposals in each group. Allocation candidates exclude files with
+retained hard links or unknown link counts. Snapshots and shared extents can
+reduce the space actually freed. Candidate byte counts are per repository
+and must not be added across overlapping proposals.
+
+The schema 4 MOVE report includes observation times, route, excluded entry
+counts and examples. An excluded subtree counts as one entry. A failed source
+or destination check returns a reason in its proposal. The ranked report never
+queues a transfer or authorizes cleanup.
 
 Registry reconciliation can prove a `sha256:<digest>` location and the
 canonical base32 raw CIDv1 derived from the same full-file SHA-256.

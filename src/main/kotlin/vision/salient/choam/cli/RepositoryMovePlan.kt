@@ -19,16 +19,21 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.time.Instant
 import java.util.concurrent.TimeUnit
 
 internal object RepositoryMovePlan {
     @Serializable
-    private data class Plan(
+    internal data class Plan(
         val schema: Int,
         val eligibleFiles: Int,
+        val excludedEntries: Int,
+        val excludedPathExamples: List<String>,
         val eligibleLogicalBytes: Long,
         val verifiedDestinationBytes: Long,
+        val verifiedDestinationFiles: Int,
         val missingDestinationBytes: Long,
+        val missingDestinationFiles: Int,
         val conflictingDestinationFiles: Int,
         val conflictingDestinationBytes: Long,
         val reportedAvailableDestinationBytes: Long?,
@@ -38,6 +43,11 @@ internal object RepositoryMovePlan {
         val logicalBytesWithRetainedHardLinks: Long,
         val logicalBytesWithUnknownLinkCount: Long,
         val reportedAllocatedSourceBytes: Long?,
+        val possibleReclaimableAllocationBytes: Long?,
+        val sourceObservedAt: String,
+        val destinationVerifiedAt: String,
+        val allocationObservedAt: String?,
+        val networkRoute: String,
         val catalogCopies: MovePlanCatalog.CopyEvidence?,
     )
 
@@ -45,8 +55,16 @@ internal object RepositoryMovePlan {
         source: Path, destination: Path, local: MachineProfile, remote: MachineProfile, exclusions: List<String>,
         catalogConfig: String?,
     ): String {
-        val catalog = catalogConfig?.let { MovePlanCatalog.read(Path.of(it)) }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(300)
+        val catalog = catalogConfig?.let { MovePlanCatalog.read(Path.of(it)) }
+        return Json.encodeToString(Plan.serializer(), inspect(source, destination, local, remote, exclusions, deadline, catalog))
+    }
+
+    fun inspect(
+        source: Path, destination: Path, local: MachineProfile, remote: MachineProfile, exclusions: List<String>,
+        deadline: Long, catalog: MovePlanCatalog? = null,
+    ): Plan {
+        val sourceObservedAt = Instant.now()
         val manifest = try {
             DirectoryMoveManifest.capture(source, exclusions, maxEntries = 100_000) {
                 if (deadline - System.nanoTime() <= 0) throw IOException("MOVE plan time budget exhausted")
@@ -61,30 +79,36 @@ internal object RepositoryMovePlan {
         val checked = SendPreflight.checkRemoteFiles(
             listOf(source.toString()), destination.toString(), remote, route, pairs, manifestTimeoutSeconds = manifestTimeout,
         ) as? PreflightOutcome.Resolved ?: throw CliktError("Could not establish destination evidence for the MOVE plan")
+        val destinationVerifiedAt = Instant.now()
         val byDestination = checked.result.entries.associateBy { it.remotePath }
         if (byDestination.size != manifest.files.size || checked.result.entries.size != manifest.files.size) {
             throw CliktError("Incomplete destination evidence for the MOVE plan")
         }
         var logicalBytes = 0L
         var alreadyVerified = 0L
+        var verifiedFiles = 0
         var missingBytes = 0L
+        var missingFiles = 0
         var conflicts = 0
         var conflictBytes = 0L
         for ((relative, fingerprint) in manifest.files) {
             val entry = byDestination["$destination/$relative"] ?: throw CliktError("Missing MOVE plan entry")
             if (entry.localSize != fingerprint.size ||
                 (entry.localChecksum != null && entry.localChecksum != fingerprint.sha256)
-            ) throw CliktError("The source changed during MOVE planning")
+            ) throw CliktError("The source changed during MOVE planning: $relative")
             logicalBytes = Math.addExact(logicalBytes, fingerprint.size)
             when (entry.status) {
                 SendFileStatus.IDENTICAL -> {
                     if (fingerprint.sha256 == null || entry.remoteChecksum != fingerprint.sha256 ||
                         entry.remoteSize != fingerprint.size
-                    ) throw CliktError("Destination content evidence did not match the MOVE manifest")
+                    ) throw CliktError("Destination content evidence did not match the MOVE manifest: $relative")
+                    verifiedFiles++
                     alreadyVerified = Math.addExact(alreadyVerified, fingerprint.size)
                 }
-                SendFileStatus.NEW ->
+                SendFileStatus.NEW -> {
+                    missingFiles++
                     missingBytes = Math.addExact(missingBytes, fingerprint.size)
+                }
                 SendFileStatus.CONFLICT -> {
                     conflicts++
                     conflictBytes = Math.addExact(conflictBytes, fingerprint.size)
@@ -94,6 +118,7 @@ internal object RepositoryMovePlan {
         var uniqueBytes = 0L
         var retainedLinkBytes = 0L
         var unknownLinkBytes = 0L
+        val reclaimableCandidates = mutableSetOf<Path>()
         val byIdentity = manifest.files.entries.groupBy { it.value.fileKey }
         for (links in byIdentity.values) {
             val fingerprint = links.first().value
@@ -104,7 +129,7 @@ internal object RepositoryMovePlan {
                 val file = source.resolve(relative)
                 val count = runCatching { (Files.getAttribute(file, "unix:nlink", NOFOLLOW_LINKS) as? Number)?.toLong() }.getOrNull()
                 if (runCatching { SourceGuard.moveIdentity(file) }.getOrNull() != expectedIdentity) {
-                    throw CliktError("The source changed during MOVE planning")
+                    throw CliktError("The source changed during MOVE planning: $relative")
                 }
                 count
             }.toSet()
@@ -114,6 +139,8 @@ internal object RepositoryMovePlan {
                 unknownLinkBytes = Math.addExact(unknownLinkBytes, fingerprint.size)
             } else if (linkCount > links.size) {
                 retainedLinkBytes = Math.addExact(retainedLinkBytes, fingerprint.size)
+            } else {
+                reclaimableCandidates.add(source.resolve(links.first().key))
             }
         }
         val capacityTimeout = TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime()).coerceAtMost(10)
@@ -122,12 +149,15 @@ internal object RepositoryMovePlan {
             val (relative, fingerprint) = links.first()
             source.resolve(relative) to fingerprint
         }
-        val allocated = readAllocatedBytes(representatives, deadline)
+        val allocation = readAllocatedBytes(representatives, reclaimableCandidates, deadline)
+        val allocationObservedAt = allocation?.let { Instant.now().toString() }
         val catalogCopies = catalog?.inspect(manifest.files.values, deadline)
-        return Json.encodeToString(Plan.serializer(), Plan(
-            schema = 3,
+        return Plan(
+            schema = 4,
             eligibleFiles = manifest.files.size, eligibleLogicalBytes = logicalBytes,
+            excludedEntries = manifest.excludedEntries, excludedPathExamples = manifest.excludedPathExamples,
             verifiedDestinationBytes = alreadyVerified, missingDestinationBytes = missingBytes,
+            verifiedDestinationFiles = verifiedFiles, missingDestinationFiles = missingFiles,
             conflictingDestinationFiles = conflicts, conflictingDestinationBytes = conflictBytes,
             reportedAvailableDestinationBytes = available,
             projectedAvailableDestinationBytes = available?.takeIf { conflicts == 0 }?.minus(missingBytes),
@@ -135,13 +165,22 @@ internal object RepositoryMovePlan {
             uniqueSourceLogicalBytes = uniqueBytes,
             logicalBytesWithRetainedHardLinks = retainedLinkBytes,
             logicalBytesWithUnknownLinkCount = unknownLinkBytes,
-            reportedAllocatedSourceBytes = allocated,
+            reportedAllocatedSourceBytes = allocation?.total,
+            possibleReclaimableAllocationBytes = allocation?.candidate,
+            sourceObservedAt = sourceObservedAt.toString(),
+            destinationVerifiedAt = destinationVerifiedAt.toString(),
+            allocationObservedAt = allocationObservedAt,
+            networkRoute = route.mode.name,
             catalogCopies = catalogCopies,
-        ))
+        )
     }
 
     /** Measure filesystem-reported allocation once per inode, without inferring reclaimable space. */
-    private fun readAllocatedBytes(files: List<Pair<Path, SourceFingerprint>>, deadline: Long): Long? {
+    private data class Allocation(val total: Long, val candidate: Long)
+
+    private fun readAllocatedBytes(
+        files: List<Pair<Path, SourceFingerprint>>, candidates: Set<Path>, deadline: Long,
+    ): Allocation? {
         val platform = System.getProperty("os.name")
         val command = when {
             platform.startsWith("Mac") -> listOf("/usr/bin/stat", "-f", "%b|512|%z|%d|%i")
@@ -149,6 +188,7 @@ internal object RepositoryMovePlan {
             else -> return null
         }
         var total = 0L
+        var candidate = 0L
         for (batch in files.chunked(48)) {
             val remaining = TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime()).coerceAtMost(10)
             if (remaining < 1) return null
@@ -175,10 +215,12 @@ internal object RepositoryMovePlan {
                     (identity["ino"] as? Number)?.toLong() != inode ||
                     runCatching { SourceGuard.moveIdentity(file) }.getOrNull() != fingerprint.copy(sha256 = null)
                 ) throw CliktError("The source changed during MOVE allocation measurement")
-                total = runCatching { Math.addExact(total, Math.multiplyExact(blocks, unit)) }.getOrNull() ?: return null
+                val allocated = runCatching { Math.multiplyExact(blocks, unit) }.getOrNull() ?: return null
+                total = runCatching { Math.addExact(total, allocated) }.getOrNull() ?: return null
+                if (file in candidates) candidate = runCatching { Math.addExact(candidate, allocated) }.getOrNull() ?: return null
             }
         }
-        return total
+        return Allocation(total, candidate)
     }
 
     private fun readAvailableBytes(destination: Path, remote: MachineProfile, route: NetworkRoute, timeout: Long): Long? {

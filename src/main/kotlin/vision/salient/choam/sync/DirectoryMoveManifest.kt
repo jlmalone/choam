@@ -11,7 +11,9 @@ import java.nio.file.attribute.BasicFileAttributes
 /** Candidate source files captured together before destination verification. */
 internal class DirectoryMoveManifest private constructor(
     val rootFileKey: Any,
-    val files: Map<String, SourceFingerprint>
+    val files: Map<String, SourceFingerprint>,
+    val excludedEntries: Int,
+    val excludedPathExamples: List<String>,
 ) {
     companion object {
         fun capture(
@@ -28,6 +30,12 @@ internal class DirectoryMoveManifest private constructor(
             val captured = linkedMapOf<String, SourceFingerprint>()
             val directories = mutableMapOf<Path, BasicFileAttributes>()
             var entries = 0
+            var excludedEntries = 0
+            val excludedPathExamples = mutableListOf<String>()
+            fun recordExclusion(path: Path) {
+                excludedEntries++
+                if (excludedPathExamples.size < 16) excludedPathExamples.add(source.relativize(path).toString())
+            }
             fun checkEntry() {
                 check()
                 if (entries >= maxEntries) throw IOException("MOVE manifest entry budget exhausted")
@@ -41,6 +49,7 @@ internal class DirectoryMoveManifest private constructor(
                     }
                     if (dir != source && (dir.fileName.toString() == ".rsync-partial" ||
                             excluded.matches(source.relativize(dir), directory = true))) {
+                        recordExclusion(dir)
                         return FileVisitResult.SKIP_SUBTREE
                     }
                     if (Files.getFileStore(dir) != filesystem) {
@@ -54,17 +63,20 @@ internal class DirectoryMoveManifest private constructor(
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                     checkEntry()
                     val relative = source.relativize(file)
-                    if (excluded.matches(relative, directory = false)) return FileVisitResult.CONTINUE
+                    if (excluded.matches(relative, directory = false)) {
+                        recordExclusion(file)
+                        return FileVisitResult.CONTINUE
+                    }
                     val name = relative.toString()
                     if (Path.of(name) != relative) throw IOException("MOVE path cannot be represented in the manifest")
                     if (!attrs.isRegularFile || attrs.fileKey() == null || Files.getFileStore(file) != filesystem) {
-                        throw IOException("MOVE source contains a non-regular or unidentified file")
+                        throw IOException("MOVE source contains a non-regular or unidentified file: $relative")
                     }
                     val fingerprint = SourceGuard.captureMoveFingerprint(file, check)
                     if (attrs.fileKey() != fingerprint.fileKey || attrs.size() != fingerprint.size ||
                         attrs.lastModifiedTime().toInstant() != fingerprint.mtime
                     ) {
-                        throw IOException("MOVE source changed during manifest capture")
+                        throw IOException("MOVE source changed during manifest capture: $relative")
                     }
                     captured[name] = fingerprint
                     return FileVisitResult.CONTINUE
@@ -80,7 +92,7 @@ internal class DirectoryMoveManifest private constructor(
                 }
             }
             if (captured.isEmpty()) throw IOException("MOVE source has no eligible files to verify")
-            return DirectoryMoveManifest(rootKey, captured.toMap())
+            return DirectoryMoveManifest(rootKey, captured.toMap(), excludedEntries, excludedPathExamples.toList())
         }
     }
 }
