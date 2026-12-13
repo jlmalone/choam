@@ -14,8 +14,8 @@ import vision.salient.choam.sync.MoveUnixFsProof
 import vision.salient.choam.sync.PostTransferVerifier
 import vision.salient.choam.sync.QueueRunLock
 import vision.salient.choam.sync.SourceFingerprint
-import vision.salient.choam.sync.moveSourceParentKey
 import vision.salient.choam.sync.moveCleanupStage
+import vision.salient.choam.sync.moveCleanupSourceAbsent
 import vision.salient.choam.sync.moveHostsOverlap
 import java.io.IOException
 import java.nio.file.Files
@@ -123,7 +123,9 @@ class MoveCleanupCommand : CliktCommand(
             val lock = QueueRunLock()
             if (!lock.tryAcquire()) throw CliktError("Another queue processor is active.")
             lock.use {
-                val result = journal.restoreStaged(attempt)
+                val current = journal.findAttempt(UUID.fromString(attempt.id))
+                    ?: throw CliktError("Cleanup receipt is unavailable.")
+                val result = journal.restoreStaged(current)
                 if (!result.passed) throw CliktError(result.detail)
                 echo(result.detail)
             }
@@ -134,7 +136,6 @@ class MoveCleanupCommand : CliktCommand(
         val sourceMachine = attempt.registrySourceMachine
             ?: throw CliktError("This attempt has no recorded registry source authority.")
         val source = Path.of(attempt.sourcePath)
-        val staged = moveCleanupStage(source, attempt.id)
         val interrupted = attempt.outcome == null && attempt.finishedAt == null
         val recorded = attempt.outcome in setOf("REMOVAL_CONFIRMED", "ABSENCE_RECONCILED") && attempt.finishedAt != null
         val unconfirmed = attempt.outcome == "REMOVAL_UNCONFIRMED" && attempt.finishedAt != null
@@ -142,10 +143,8 @@ class MoveCleanupCommand : CliktCommand(
             throw CliktError("Registry replay requires a recorded cleanup outcome or an interrupted attempt with source parent evidence.")
         }
         fun requireSourceAbsence() {
-            if (!Files.notExists(source, NOFOLLOW_LINKS) || !Files.notExists(staged, NOFOLLOW_LINKS) ||
-                (attempt.sourceParentKey != null && moveSourceParentKey(source) != attempt.sourceParentKey)
-            ) {
-                throw CliktError("The original and staged source must both be absent in the recorded parent directory.")
+            if (!moveCleanupSourceAbsent(source, attempt.id, attempt.sourceParentKey, attempt.stageParentKey)) {
+                throw CliktError("The original and staged source must both be absent, and any remaining parent directories must match the receipt.")
             }
         }
         val config = ConfigResolver.resolve()
@@ -160,6 +159,9 @@ class MoveCleanupCommand : CliktCommand(
         val lock = QueueRunLock()
         if (!lock.tryAcquire()) throw CliktError("Another queue processor is active.")
         lock.use {
+            if (journal.findAttempt(UUID.fromString(attempt.id)) != attempt) {
+                throw CliktError("The cleanup receipt changed. Inspect the current receipt before retrying.")
+            }
             if (!unconfirmed) requireSourceAbsence()
             val route = NetworkDetector().detectBestRoute(local, remote)
             if (!PostTransferVerifier.verifySingleFile(

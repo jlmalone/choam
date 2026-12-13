@@ -239,18 +239,17 @@ internal class MoveCleanupJournal(
     fun reconcileInterruptedAbsence(attempt: Attempt): Boolean {
         val path = Path.of(attempt.sourcePath)
         if (!path.isAbsolute || attempt.sourceParentKey == null || attempt.outcome != null) return false
-        val staged = moveCleanupStage(path, attempt.id)
         return connection().use { connection ->
             connection.prepareStatement("""
                 UPDATE move_cleanup_attempts SET outcome = 'ABSENCE_RECONCILED', finished_at = ?
-                WHERE attempt_id = ? AND outcome IS NULL AND source_parent_key = ?
+                WHERE attempt_id = ? AND outcome IS NULL AND source_parent_key = ? AND stage_parent_key IS ?
             """.trimIndent()).use { statement ->
                 statement.setString(1, Instant.now().toString())
                 statement.setString(2, attempt.id)
                 statement.setString(3, attempt.sourceParentKey)
-                Files.notExists(path, NOFOLLOW_LINKS) &&
-                    Files.notExists(staged, NOFOLLOW_LINKS) &&
-                    moveSourceParentKey(path) == attempt.sourceParentKey && statement.executeUpdate() == 1
+                statement.setString(4, attempt.stageParentKey)
+                moveCleanupSourceAbsent(path, attempt.id, attempt.sourceParentKey, attempt.stageParentKey) &&
+                    statement.executeUpdate() == 1
             }
         }
     }
@@ -526,6 +525,16 @@ internal fun isMoveCleanupStagedPath(path: Path): Boolean =
 
 internal fun moveCleanupStage(source: Path, attemptId: String): Path =
     source.toAbsolutePath().normalize().parent.resolve("$MOVE_CLEANUP_STAGE_PREFIX$attemptId").resolve("source")
+
+internal fun moveCleanupSourceAbsent(
+    source: Path, attemptId: String, sourceParentKey: String?, stageParentKey: String?,
+): Boolean {
+    val staged = moveCleanupStage(source, attemptId)
+    return Files.notExists(source, NOFOLLOW_LINKS) && Files.notExists(staged, NOFOLLOW_LINKS) &&
+        (sourceParentKey == null || moveSourceParentKey(source) == sourceParentKey) &&
+        (stageParentKey == null || Files.notExists(staged.parent, NOFOLLOW_LINKS) ||
+            moveSourceParentKey(staged) == stageParentKey)
+}
 
 internal fun moveSourceParentKey(source: Path): String? {
     val parent = source.toAbsolutePath().normalize().parent ?: return null
