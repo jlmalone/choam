@@ -14,7 +14,8 @@ internal class DirectoryMoveManifest private constructor(
     val files: Map<String, SourceFingerprint>
 ) {
     companion object {
-        fun capture(source: Path): DirectoryMoveManifest {
+        fun capture(source: Path, exclusions: List<String> = emptyList()): DirectoryMoveManifest {
+            val excluded = DirectoryMoveExclusions(exclusions)
             val root = Files.readAttributes(source, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
             val rootKey = root.fileKey()
             if (!root.isDirectory || rootKey == null) {
@@ -25,7 +26,8 @@ internal class DirectoryMoveManifest private constructor(
             val directories = mutableMapOf<Path, BasicFileAttributes>()
             Files.walkFileTree(source, object : SimpleFileVisitor<Path>() {
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    if (dir != source && isExcludedFromTree(dir.fileName.toString())) {
+                    if (dir != source && (dir.fileName.toString() == ".rsync-partial" ||
+                            excluded.matches(source.relativize(dir), directory = true))) {
                         return FileVisitResult.SKIP_SUBTREE
                     }
                     if (Files.getFileStore(dir) != filesystem) {
@@ -37,8 +39,8 @@ internal class DirectoryMoveManifest private constructor(
                 }
 
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    if (isExcludedFromTree(file.fileName.toString())) return FileVisitResult.CONTINUE
                     val relative = source.relativize(file)
+                    if (excluded.matches(relative, directory = false)) return FileVisitResult.CONTINUE
                     val name = relative.toString()
                     if (Path.of(name) != relative) throw IOException("MOVE path cannot be represented in the manifest")
                     val identity = attrs.fileKey()
@@ -68,6 +70,44 @@ internal class DirectoryMoveManifest private constructor(
             }
             if (captured.isEmpty()) throw IOException("MOVE source has no eligible files to verify")
             return DirectoryMoveManifest(rootKey, captured.toMap())
+        }
+    }
+}
+
+/** Supported rsync exclude rules, with ambiguous or unsupported syntax refused at admission. */
+internal class DirectoryMoveExclusions(patterns: List<String>) {
+    private data class Rule(val directoryOnly: Boolean, val basenameOnly: Boolean, val pattern: Regex)
+
+    private val rules = patterns.map { raw ->
+        val directoryOnly = raw.endsWith('/')
+        val anchored = raw.startsWith('/')
+        val path = raw.removePrefix("/").removeSuffix("/")
+        require(raw != "!" && raw.isNotBlank() && raw.none { it in "[]\\\u0000\n\r" } &&
+            "**" !in raw && !raw.startsWith("- ") && !raw.startsWith("+ ") &&
+            path.split('/').all { it.isNotEmpty() && it != "." && it != ".." }
+        ) { "Unsupported custom directory MOVE exclusion" }
+        val basenameOnly = !anchored && '/' !in path
+        val expression = buildString {
+            if (!anchored && !basenameOnly) append("(?:[^/]*/)*")
+            for (byte in path.toByteArray(Charsets.UTF_8)) {
+                val char = (byte.toInt() and 255).toChar()
+                append(when (char) {
+                    '*' -> "[^/]*"
+                    '?' -> "[^/]"
+                    else -> Regex.escape(char.toString())
+                })
+            }
+        }
+        Rule(directoryOnly, basenameOnly, Regex(expression))
+    }
+
+    fun matches(relative: Path, directory: Boolean): Boolean {
+        val basename = relative.fileName.toString()
+        if (isExcludedFromTree(basename)) return true
+        return rules.any { rule ->
+            val subject = if (rule.basenameOnly) basename else relative.toString()
+            (!rule.directoryOnly || directory) &&
+                rule.pattern.matches(subject.toByteArray(Charsets.UTF_8).toString(Charsets.ISO_8859_1))
         }
     }
 }

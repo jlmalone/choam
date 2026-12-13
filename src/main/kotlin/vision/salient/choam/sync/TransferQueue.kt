@@ -32,7 +32,8 @@ data class TransferQueueEntry(
     val retryCount: Int = 0,
     val nextRetryAt: String? = null, // ISO instant — don't attempt before this time
     val force: Boolean = false,      // Allow overwriting conflicting files
-    val backup: Boolean = false      // Rename remote conflicts to .backup_TIMESTAMP before overwriting
+    val backup: Boolean = false,     // Rename remote conflicts to .backup_TIMESTAMP before overwriting
+    val moveExclusions: List<String> = emptyList()
 ) {
     companion object {
         private const val BASE_BACKOFF_MS = 30_000L     // 30 seconds

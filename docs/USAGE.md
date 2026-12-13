@@ -48,6 +48,19 @@ choam history                         # View sync history
 choam config                          # Show/validate config
 ```
 
+### Repository MOVE exclusions
+
+Live repository MOVE saves supported exclusions when it admits the queue
+entry. The same rules apply on retry and when checking which files may be
+removed. Patterns can use literal names, `*` and `?` within a component,
+a leading slash for root anchoring, and a trailing slash for directories.
+Bracket classes, escaped patterns, and recursive `**` are refused before
+admission. Excluded files and directories stay on the source.
+
+Run queue processing with a version that supports scoped MOVE claims.
+The SQLite queue refuses an older worker's claim on a filtered entry,
+which may defer entries behind it until the worker is upgraded.
+
 ### Offline catalog maintenance
 
 `choam offline-catalog maintain /absolute/path/to/maintenance.json` runs the

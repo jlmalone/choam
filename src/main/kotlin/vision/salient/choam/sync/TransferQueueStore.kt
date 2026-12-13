@@ -1,6 +1,7 @@
 package vision.salient.choam.sync
 
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import mu.KotlinLogging
 import vision.salient.choam.receipt.QueueReceiptStore
@@ -73,8 +74,37 @@ class TransferQueueStore(
                 stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_queue_dest ON transfer_queue(destination_machine, destination_path, status)")
                 stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_queue_priority ON transfer_queue(priority, created_at)")
             }
+            ensureScopedMoveClaims(conn)
         }
         publishStatusSnapshot()
+    }
+
+    private fun ensureScopedMoveClaims(conn: Connection) {
+        conn.createStatement().use { statement ->
+            statement.execute("BEGIN IMMEDIATE")
+            try {
+                val columns = statement.executeQuery("PRAGMA table_info(transfer_queue)").use { rows ->
+                    buildSet { while (rows.next()) add(rows.getString("name")) }
+                }
+                if ("move_exclusions" !in columns) {
+                    statement.execute("ALTER TABLE transfer_queue ADD COLUMN move_exclusions TEXT NOT NULL DEFAULT '[]'")
+                }
+                if ("scoped_claim" !in columns) {
+                    statement.execute("ALTER TABLE transfer_queue ADD COLUMN scoped_claim INTEGER NOT NULL DEFAULT 0")
+                }
+                statement.execute("""
+                    CREATE TRIGGER IF NOT EXISTS require_scoped_move_claim
+                    BEFORE UPDATE OF status ON transfer_queue
+                    WHEN NEW.status = 'RUNNING' AND OLD.status <> 'RUNNING'
+                         AND OLD.move_exclusions <> '[]' AND NEW.scoped_claim = OLD.scoped_claim
+                    BEGIN SELECT RAISE(IGNORE); END
+                """.trimIndent())
+                statement.execute("COMMIT")
+            } catch (error: Exception) {
+                statement.execute("ROLLBACK")
+                throw error
+            }
+        }
     }
 
     private fun getConnection(): Connection {
@@ -107,6 +137,7 @@ class TransferQueueStore(
                 encodeDefaults = true
             }
             val entries = json.decodeFromString(ListSerializer(TransferQueueEntry.serializer()), content)
+            require(entries.none { it.moveExclusions.isNotEmpty() }) { "Scoped MOVE requires the SQLite queue" }
 
             if (entries.isNotEmpty()) {
                 // Ensure table exists before migration
@@ -196,6 +227,8 @@ class TransferQueueStore(
      * backup request, or bandwidth policy must not be swallowed by an earlier COPY.
      */
     fun add(entry: TransferQueueEntry): TransferQueueEntry {
+        require(entry.moveExclusions.isEmpty() || (entry.mode == TransferMode.MOVE && entry.status == TransferStatus.PENDING))
+        val exclusions = Json.encodeToString(ListSerializer(String.serializer()), entry.moveExclusions)
         val result = getConnection().use { conn ->
             conn.createStatement().use { it.execute("BEGIN IMMEDIATE") }
             try {
@@ -206,6 +239,7 @@ class TransferQueueStore(
                       AND mode = ? AND force_overwrite = ? AND backup_before = ?
                       AND no_catalog = ?
                       AND ((bandwidth_limit_kbps IS NULL AND ? IS NULL) OR bandwidth_limit_kbps = ?)
+                      AND move_exclusions = ?
                       AND status IN ('PENDING', 'RUNNING')
                     LIMIT 1
                 """.trimIndent()).use { ps ->
@@ -223,6 +257,7 @@ class TransferQueueStore(
                         ps.setInt(8, entry.bandwidthLimitKBps)
                         ps.setInt(9, entry.bandwidthLimitKBps)
                     }
+                    ps.setString(10, exclusions)
                     ps.executeQuery().use { rs ->
                         if (rs.next()) {
                             val existingId = rs.getString("id")
@@ -233,7 +268,15 @@ class TransferQueueStore(
                 }
 
                 val result = existing ?: entry.also {
+                    check(loadById(conn, it.id) == null) { "Queue entry ID already exists" }
                     insertEntries(conn, listOf(it))
+                    if (it.moveExclusions.isNotEmpty()) {
+                        conn.prepareStatement("UPDATE transfer_queue SET move_exclusions = ? WHERE id = ?").use { statement ->
+                            statement.setString(1, exclusions)
+                            statement.setString(2, it.id)
+                            check(statement.executeUpdate() == 1)
+                        }
+                    }
                     logger.info { "Queued transfer ${it.id}: ${it.sourcePath} → ${it.destinationMachine}:${it.destinationPath}" }
                 }
                 conn.createStatement().use { it.execute("COMMIT") }
@@ -362,7 +405,8 @@ class TransferQueueStore(
 
                 conn.prepareStatement("""
                     UPDATE transfer_queue
-                    SET status = 'RUNNING', started_at = ?, pid = ?
+                    SET status = 'RUNNING', started_at = ?, pid = ?,
+                        scoped_claim = scoped_claim + CASE WHEN move_exclusions = '[]' THEN 0 ELSE 1 END
                     WHERE id = ? AND status IN ('PENDING', 'FAILED')
                 """.trimIndent()).use { ps ->
                     ps.setString(1, now)
@@ -784,7 +828,8 @@ class TransferQueueStore(
             retryCount = rs.getInt("retry_count"),
             nextRetryAt = rs.getString("next_retry_at"),
             force = rs.getInt("force_overwrite") == 1,
-            backup = rs.getInt("backup_before") == 1
+            backup = rs.getInt("backup_before") == 1,
+            moveExclusions = Json.decodeFromString<List<String>>(rs.getString("move_exclusions"))
         )
     }
 }

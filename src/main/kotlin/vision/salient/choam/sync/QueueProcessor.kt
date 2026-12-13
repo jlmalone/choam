@@ -328,7 +328,7 @@ class QueueProcessor(
         }
         return try {
             val root = source.toPath().toRealPath()
-            val current = DirectoryMoveManifest.capture(source.toPath())
+            val current = DirectoryMoveManifest.capture(source.toPath(), entry.moveExclusions)
             if (current.rootFileKey != manifest.rootFileKey || current.files != manifest.files) {
                 return VerifyResult(false, "Directory contents changed before cleanup. Source retained.")
             }
@@ -393,6 +393,10 @@ class QueueProcessor(
         guard: SourceGuard
     ): SingleResult {
         val srcFile = File(entry.sourcePath)
+        if (entry.moveExclusions.isNotEmpty() && (entry.mode != TransferMode.MOVE || !srcFile.isDirectory)) {
+            failWithBackoff(entry, "Scoped MOVE requires the original source directory")
+            return SingleResult.FAILED
+        }
         val effectiveBwLimit = bandwidthOverride ?: entry.bandwidthLimitKBps
         val exactDirectoryDestination = entry.mode == TransferMode.MOVE && srcFile.isDirectory &&
             !entry.destinationPath.endsWith("/")
@@ -410,7 +414,7 @@ class QueueProcessor(
                     failWithBackoff(entry, "Directory MOVE cleanup already began. Inspect the latest attempt with choam move-cleanup $previous.")
                     return SingleResult.FAILED
                 }
-                DirectoryMoveManifest.capture(srcFile.toPath())
+                DirectoryMoveManifest.capture(srcFile.toPath(), entry.moveExclusions)
             } catch (error: Exception) {
                 failWithBackoff(entry, "Directory MOVE manifest or cleanup journal unavailable: ${error.message}")
                 return SingleResult.FAILED

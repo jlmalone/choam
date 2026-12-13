@@ -21,6 +21,7 @@ import vision.salient.choam.sync.TransferMode
 import vision.salient.choam.sync.TransferQueueEntry
 import vision.salient.choam.sync.TransferQueueStore
 import vision.salient.choam.sync.alwaysExcludedRsyncPatterns
+import vision.salient.choam.sync.DirectoryMoveExclusions
 import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.file.Files
@@ -99,8 +100,11 @@ class MoveCommand : CliktCommand(
         if (sourceExecution != null && dryRun) throw CliktError("Source execution requires live MOVE.")
         if (!dryRun) {
             val localMachine = TargetResolver(config).findLocalMachine()
-            if (excludePatterns.any { it !in alwaysExcludedRsyncPatterns() }) {
-                throw CliktError("Live repository MOVE cannot represent this repository's custom exclusions.")
+            val customExclusions = excludePatterns.filterNot { it in alwaysExcludedRsyncPatterns() }
+            try {
+                DirectoryMoveExclusions(customExclusions)
+            } catch (error: IllegalArgumentException) {
+                throw CliktError(error.message ?: "Unsupported custom directory MOVE exclusion")
             }
             val source = Path.of(sourceRepoPath)
             val target = Path.of(targetRepoPath)
@@ -129,7 +133,8 @@ class MoveCommand : CliktCommand(
                         sourcePath = source.toString(),
                         destinationMachine = to,
                         destinationPath = target.toString(),
-                        mode = TransferMode.MOVE
+                        mode = TransferMode.MOVE,
+                        moveExclusions = customExclusions
                     )
                 )
                 echo("Repository MOVE queue entry: ${admitted.id}")
@@ -195,7 +200,7 @@ class MoveCommand : CliktCommand(
             sourceMachine = if (!sourceIsLocal) sourceMachine else null,
             targetMachine = if (!targetIsLocal) targetMachine else null,
             route = route,
-            excludePatterns = excludePatterns,
+            excludePatterns = (alwaysExcludedRsyncPatterns() + excludePatterns).distinct(),
             dryRun = true,
             appendSourceSlash = true
         )
