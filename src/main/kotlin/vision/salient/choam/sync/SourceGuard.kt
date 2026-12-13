@@ -290,8 +290,8 @@ class SourceGuard private constructor(
         return VerifyResult(true, "Source unchanged")
     }
 
-    /** Recheck the guarded source after remote byte verification, just before cleanup. */
-    fun verifyMoveSourceForCleanup(): VerifyResult {
+    /** Remove the guarded file only after the caller verifies the destination fingerprint. */
+    fun removeVerifiedMoveSource(): VerifyResult {
         if (mode != TransferMode.MOVE || fingerprint.sha256 == null || fingerprint.fileKey == null) {
             return VerifyResult(false, "Source lacks a guarded regular-file digest")
         }
@@ -303,13 +303,25 @@ class SourceGuard private constructor(
         if (!contents.passed) return contents
         val quiescence = verifySqliteMoveQuiescent()
         if (!quiescence.passed) return quiescence
+        if (isSqlite(sourcePath) && listOf("-wal", "-shm", "-journal").any {
+                !Files.notExists(Path.of(sourcePath + it), NOFOLLOW_LINKS)
+            }
+        ) {
+            return VerifyResult(false, "SQLite sidecars are present or could not be ruled out")
+        }
         val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
         if (!attributes.isRegularFile || attributes.fileKey() != fingerprint.fileKey ||
             attributes.size() != fingerprint.size || attributes.lastModifiedTime().toInstant() != fingerprint.mtime
         ) {
             return VerifyResult(false, "Source identity or metadata changed before cleanup")
         }
-        return VerifyResult(true, "Guarded source revalidated")
+        return try {
+            Files.delete(path)
+            if (Files.notExists(path, NOFOLLOW_LINKS)) VerifyResult(true, "Guarded source removed")
+            else VerifyResult(false, "Source removal could not be confirmed")
+        } catch (e: IOException) {
+            VerifyResult(false, "Source removal failed: ${e.message}")
+        }
     }
 
     private fun verifyDirectoryUnchanged(dir: File): VerifyResult {

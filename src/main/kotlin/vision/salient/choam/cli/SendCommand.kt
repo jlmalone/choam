@@ -400,17 +400,11 @@ class SendCommand : CliktCommand(
                                 srcFile, destPath, remoteMachine, route, guard.fingerprint
                             )
                             if (verified) {
-                                val cleanupCheck = guard.verifyMoveSourceForCleanup()
+                                val cleanupCheck = guard.removeVerifiedMoveSource()
                                 if (!cleanupCheck.passed) {
-                                    echo("  ${cleanupCheck.detail} — source kept")
+                                    echo("  ${cleanupCheck.detail}")
                                     errors++
                                     continue
-                                }
-                                Files.deleteIfExists(Path.of(src))
-                                // For SQLite MOVE: also delete WAL and SHM
-                                if (SourceGuard.isSqlite(src)) {
-                                    Files.deleteIfExists(Path.of("$src-wal"))
-                                    Files.deleteIfExists(Path.of("$src-shm"))
                                 }
                                 echo("  \u001b[32m✓\u001b[0m Moved: $srcName (SHA-256 verified, source guarded)")
                             } else {

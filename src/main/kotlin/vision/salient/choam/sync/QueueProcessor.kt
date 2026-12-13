@@ -412,21 +412,15 @@ class QueueProcessor(
                             failWithBackoff(entry, reason)
                             return SingleResult.FAILED
                         }
-                        val cleanupCheck = guard.verifyMoveSourceForCleanup()
+                        val cleanupCheck = guard.removeVerifiedMoveSource()
                         if (!cleanupCheck.passed) {
-                            echo("  ${entry.id}: ${cleanupCheck.detail} — source kept")
+                            echo("  ${entry.id}: ${cleanupCheck.detail}")
                             failWithBackoff(entry, "[SG_VERIFY] ${cleanupCheck.detail}")
                             return SingleResult.FAILED
                         }
                         authoritativeComparison = true
 
                         echo("  ${entry.id}: $totalFiles file(s) verified (size + SHA-256) at destination")
-                        Files.deleteIfExists(Path.of(entry.sourcePath))
-                        // For SQLite MOVE: also delete WAL and SHM
-                        if (SourceGuard.isSqlite(entry.sourcePath)) {
-                            Files.deleteIfExists(Path.of("${entry.sourcePath}-wal"))
-                            Files.deleteIfExists(Path.of("${entry.sourcePath}-shm"))
-                        }
                         echo("  ${entry.id}: deleted local ${srcFile.name}")
                     } else {
                         echo("  ${entry.id}: already present at destination — skipping")
@@ -609,17 +603,11 @@ class QueueProcessor(
                         srcFile, entry.destinationPath, remoteMachine, route, guard.fingerprint
                     )
                     if (verified) {
-                        val cleanupCheck = guard.verifyMoveSourceForCleanup()
+                        val cleanupCheck = guard.removeVerifiedMoveSource()
                         if (!cleanupCheck.passed) {
-                            echo("  ${entry.id}: ${cleanupCheck.detail} — source kept")
+                            echo("  ${entry.id}: ${cleanupCheck.detail}")
                             failWithBackoff(entry, "[SG_VERIFY] ${cleanupCheck.detail}", bytes)
                             return SingleResult.FAILED
-                        }
-                        Files.deleteIfExists(Path.of(entry.sourcePath))
-                        // For SQLite MOVE: also delete WAL and SHM
-                        if (SourceGuard.isSqlite(entry.sourcePath)) {
-                            Files.deleteIfExists(Path.of("${entry.sourcePath}-wal"))
-                            Files.deleteIfExists(Path.of("${entry.sourcePath}-shm"))
                         }
                         echo("  ${entry.id}: moved ${srcFile.name} (SHA-256 verified, source guarded)")
                     } else {
