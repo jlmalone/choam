@@ -116,6 +116,14 @@ does not change transfer or cleanup authorization.
 same bounded operation for manual and scheduled refreshes. Store this
 configuration privately alongside the local catalog index.
 
+For a Server Monitor job configured with `requiresCompletionReceipt`, pass
+`--completion-receipt`. The cycle writes the matching
+`SERVER_MONITOR_JOB_RUN_ID` receipt to stdout after releasing the maintenance
+lock if all launched work is known to have finished. A local scan can return
+a permission error alongside the receipt. An unsuccessful peer pull or a
+timed-out stage leaves admission held for inspection. A receipt can cover a
+bounded cycle that leaves catalog pages for a later run.
+
 ```json
 {
   "format": 1,

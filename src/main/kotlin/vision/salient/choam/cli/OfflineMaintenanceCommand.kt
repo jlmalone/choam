@@ -3,6 +3,8 @@ package vision.salient.choam.cli
 import com.github.ajalt.clikt.core.CliktCommand
 import com.github.ajalt.clikt.core.CliktError
 import com.github.ajalt.clikt.parameters.arguments.argument
+import com.github.ajalt.clikt.parameters.options.flag
+import com.github.ajalt.clikt.parameters.options.option
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.nio.channels.FileChannel
@@ -13,6 +15,7 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.WRITE
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.system.measureTimeMillis
 
@@ -36,8 +39,23 @@ private data class PeerCatalog(val host: String, val origin: String, val root: S
 
 internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help = "Run one bounded offline catalog maintenance cycle") {
     private val configPath by argument("configuration-file")
+    private val completionReceipt by option(
+        "--completion-receipt", help = "On success, reserve stdout for the Infrastructure Agent run receipt."
+    ).flag()
+
+    @Serializable
+    private data class Completion(val schema: Int, val runID: String, val workFinished: Boolean)
+    private data class CycleResult(val failure: CliktError?, val remoteCompletionConfirmed: Boolean)
 
     override fun run() {
+        val runId = if (completionReceipt) {
+            val raw = System.getenv("SERVER_MONITOR_JOB_RUN_ID")
+            raw?.let { value ->
+                runCatching { UUID.fromString(value).toString() }.getOrNull()
+                    ?.takeIf { it.equals(value, ignoreCase = true) }
+            }
+                ?: throw CliktError("--completion-receipt requires a valid Infrastructure Agent run ID")
+        } else null
         val file = Path.of(configPath).toRealPath()
         val config = Files.newInputStream(file).use {
             val bytes = it.readNBytes(16_385)
@@ -47,10 +65,14 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         validate(config)
         val index = Path.of(config.indexPath)
         val lockPath = index.parent.resolve("maintenance.lock")
-        FileChannel.open(lockPath, CREATE, WRITE).use { channel ->
+        val result = FileChannel.open(lockPath, CREATE, WRITE).use { channel ->
             val lock = channel.tryLock() ?: throw CliktError("Catalog maintenance is already active")
             lock.use { maintain(config, index.resolveSibling("${index.fileName}.maintenance-cursor")) }
         }
+        if (runId != null && result.remoteCompletionConfirmed) {
+            echo(Json.encodeToString(Completion.serializer(), Completion(1, runId, true)))
+        }
+        result.failure?.let { throw it }
     }
 
     private fun validate(config: MaintenanceConfiguration) {
@@ -63,7 +85,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             config.publishSeconds in 1..120 && config.publishSeconds < config.totalSeconds)
     }
 
-    private fun maintain(config: MaintenanceConfiguration, cursorPath: Path) {
+    private fun maintain(config: MaintenanceConfiguration, cursorPath: Path): CycleResult {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(config.totalSeconds)
         val choam = listOf(
             Path.of(System.getProperty("java.home"), "bin", "java").toString(),
@@ -74,6 +96,7 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
         val start = reserveNextStart(cursorPath, total)
         var failures = 0
         var permissionRequired = false
+        var remoteCompletionConfirmed = true
         for (offset in 0 until total) {
             val position = (start + offset) % total
             if (deadline - System.nanoTime() <= 0) {
@@ -92,15 +115,24 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
                     "pull", "--ssh-config", config.sshConfigPath,
                     peer.host, peer.origin, peer.root, config.indexPath,
                 )
-                stage("pull ${peerPosition + 1}", pull, 34, deadline)
+                stage("pull ${peerPosition + 1}", pull, 34, deadline).also {
+                    if (it != 0) remoteCompletionConfirmed = false
+                }
             }
             if (status != 0) failures++
+            if (completionReceipt && !remoteCompletionConfirmed) {
+                val deferred = total - offset - 1
+                if (deferred > 0) echo("$deferred maintenance items deferred after an unsuccessful peer pull", err = true)
+                break
+            }
         }
-        if (permissionRequired) {
-            throw CliktError("$failures maintenance stages did not complete. Restore the scheduled scanner's volume and state access.",
+        val failure = when {
+            permissionRequired -> CliktError("$failures maintenance stages did not complete. Restore the scheduled scanner's volume and state access.",
                 statusCode = 77)
+            failures != 0 -> CliktError("$failures maintenance stages did not complete")
+            else -> null
         }
-        if (failures != 0) throw CliktError("$failures maintenance stages did not complete")
+        return CycleResult(failure, remoteCompletionConfirmed)
     }
 
     private fun reserveNextStart(path: Path, count: Int): Int {
@@ -150,16 +182,28 @@ internal class OfflineMaintenanceCommand : CliktCommand(name = "maintain", help 
             val remaining = minOf(TimeUnit.SECONDS.toNanos(seconds), deadline - System.nanoTime())
             if (remaining <= 0) return null
             runCatching {
-                val process = ProcessBuilder(listOf("/usr/bin/nice", "-n", "19") + command).inheritIO().start()
+                val builder = ProcessBuilder(listOf("/usr/bin/nice", "-n", "19") + command).inheritIO()
+                if (completionReceipt) builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                val process = builder.start()
                 try {
-                    if (process.waitFor(remaining, TimeUnit.NANOSECONDS)) status = process.exitValue()
+                    if (!process.waitFor(remaining, TimeUnit.NANOSECONDS)) {
+                        throw CliktError("$label timed out. Remaining maintenance stages were deferred.")
+                    }
+                    status = process.exitValue()
                 } finally {
                     if (process.isAlive) {
                         process.descendants().use { children -> children.forEach { it.destroyForcibly() } }
                         process.destroyForcibly()
                     }
                 }
-            }.onFailure { echo("$label could not complete: ${it.javaClass.simpleName}", err = true) }
+            }.onFailure {
+                if (it is CliktError) throw it
+                if (it is InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw CliktError("$label was interrupted. Remaining maintenance stages were deferred.")
+                }
+                echo("$label could not complete: ${it.javaClass.simpleName}", err = true)
+            }
         }
         echo("$label elapsedMs=$elapsed exit=${status ?: "timeout-or-launch-failure"}", err = true)
         return status
