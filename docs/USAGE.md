@@ -75,6 +75,20 @@ and physical drive independence require separate evidence. The plan does
 not queue a transfer or authorize cleanup. Source capture is limited to
 100,000 entries and a five-minute deadline.
 
+Add `--plan-catalog <private-mapping.json>` for historical copy evidence
+in the schema 3 plan. The JSON mapping contains `index` (absolute path
+to the local offline index), `sourcePhysicalDevice` (the UUID for the
+physical device holding the source filesystem), and `physicalDevices` (up
+to 256 entries with `origin`, `root`, and `physicalDevice` UUIDs). Use the
+same physical device UUID for all roots on that device.
+
+The plan counts catalog matches on mapped devices other than the supplied
+source device. Searches check at most 1,024 distinct digest and size pairs
+and 256 locations per pair, in up to five seconds of the overall planning
+budget between database operations. Incomplete lookups are counted separately.
+Results depend on the mapping and published digests. They do not establish
+accessibility, current content integrity, or permission to reclaim space.
+
 Registry reconciliation can prove a `sha256:<digest>` location and the
 canonical base32 raw CIDv1 derived from the same full-file SHA-256.
 When a UnixFS CIDv1 conflicts with those identities, CHOAM can run the

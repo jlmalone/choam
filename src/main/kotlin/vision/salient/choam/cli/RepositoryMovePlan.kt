@@ -24,7 +24,7 @@ import java.util.concurrent.TimeUnit
 internal object RepositoryMovePlan {
     @Serializable
     private data class Plan(
-        val schema: Int = 2,
+        val schema: Int,
         val eligibleFiles: Int,
         val eligibleLogicalBytes: Long,
         val verifiedDestinationBytes: Long,
@@ -38,11 +38,14 @@ internal object RepositoryMovePlan {
         val logicalBytesWithRetainedHardLinks: Long,
         val logicalBytesWithUnknownLinkCount: Long,
         val reportedAllocatedSourceBytes: Long?,
+        val catalogCopies: MovePlanCatalog.CopyEvidence?,
     )
 
     fun create(
         source: Path, destination: Path, local: MachineProfile, remote: MachineProfile, exclusions: List<String>,
+        catalogConfig: String?,
     ): String {
+        val catalog = catalogConfig?.let { MovePlanCatalog.read(Path.of(it)) }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(300)
         val manifest = try {
             DirectoryMoveManifest.capture(source, exclusions, maxEntries = 100_000) {
@@ -74,8 +77,12 @@ internal object RepositoryMovePlan {
             ) throw CliktError("The source changed during MOVE planning")
             logicalBytes = Math.addExact(logicalBytes, fingerprint.size)
             when (entry.status) {
-                SendFileStatus.IDENTICAL ->
+                SendFileStatus.IDENTICAL -> {
+                    if (fingerprint.sha256 == null || entry.remoteChecksum != fingerprint.sha256 ||
+                        entry.remoteSize != fingerprint.size
+                    ) throw CliktError("Destination content evidence did not match the MOVE manifest")
                     alreadyVerified = Math.addExact(alreadyVerified, fingerprint.size)
+                }
                 SendFileStatus.NEW ->
                     missingBytes = Math.addExact(missingBytes, fingerprint.size)
                 SendFileStatus.CONFLICT -> {
@@ -116,7 +123,9 @@ internal object RepositoryMovePlan {
             source.resolve(relative) to fingerprint
         }
         val allocated = readAllocatedBytes(representatives, deadline)
+        val catalogCopies = catalog?.inspect(manifest.files.values, deadline)
         return Json.encodeToString(Plan.serializer(), Plan(
+            schema = 3,
             eligibleFiles = manifest.files.size, eligibleLogicalBytes = logicalBytes,
             verifiedDestinationBytes = alreadyVerified, missingDestinationBytes = missingBytes,
             conflictingDestinationFiles = conflicts, conflictingDestinationBytes = conflictBytes,
@@ -127,6 +136,7 @@ internal object RepositoryMovePlan {
             logicalBytesWithRetainedHardLinks = retainedLinkBytes,
             logicalBytesWithUnknownLinkCount = unknownLinkBytes,
             reportedAllocatedSourceBytes = allocated,
+            catalogCopies = catalogCopies,
         ))
     }
 

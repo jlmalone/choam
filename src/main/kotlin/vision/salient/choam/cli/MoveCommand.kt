@@ -64,6 +64,7 @@ class MoveCommand : CliktCommand(
     private val to by option("--to", help = "Target machine name").required()
     private val dryRun by option("--dry-run", "-n", help = "Show what would be moved without transferring or deleting").flag()
     private val plan by option("--plan", help = "Check contents and estimate space from the source machine without moving files.").flag()
+    private val planCatalog by option("--plan-catalog", help = "Private catalog and physical device mapping JSON for advisory copy evidence.")
     private val sourceExecution by option("--source-execution", hidden = true)
 
     override fun run() {
@@ -100,6 +101,7 @@ class MoveCommand : CliktCommand(
         val repoConfig = config.repositories[repo]
         val excludePatterns = repoConfig?.excludePatterns ?: config.defaultSyncRules.excludePatterns
         if (dryRun && plan) throw CliktError("Choose either --dry-run or --plan.")
+        if (planCatalog != null && !plan) throw CliktError("--plan-catalog requires --plan.")
         if (sourceExecution != null && (dryRun || plan)) throw CliktError("Source execution requires live MOVE.")
         if (!dryRun) {
             val localMachine = TargetResolver(config).findLocalMachine()
@@ -118,7 +120,7 @@ class MoveCommand : CliktCommand(
             }
             if (plan) {
                 if (localMachine != sourceMachine) throw CliktError("Run the repository plan on the configured source machine.")
-                echo(RepositoryMovePlan.create(source, target, sourceMachine, targetMachine, customExclusions))
+                echo(RepositoryMovePlan.create(source, target, sourceMachine, targetMachine, customExclusions, planCatalog))
                 return
             }
             val binding = requestBinding(source, target, sourceMachine, targetMachine, excludePatterns)
