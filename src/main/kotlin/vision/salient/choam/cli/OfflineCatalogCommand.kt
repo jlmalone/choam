@@ -1055,9 +1055,9 @@ private fun activateDelta(path: Path, delta: CatalogDelta): Int {
                 require(!current.withdrawn && current.revision == delta.baseRevision && current.digest == delta.baseDigest) {
                     "Delta base revision or digest does not match"
                 }
-                ensurePathSearchIndex(db)
                 applyLocationChanges(db, delta)
             }
+            ensurePathSearchIndex(db)
             db.createStatement().use { it.execute("COMMIT") }
             changed
         } catch (failure: Exception) {
@@ -1215,7 +1215,6 @@ private fun activateSnapshot(
                 """.trimIndent())
                 it.execute("CREATE INDEX IF NOT EXISTS offline_locations_content ON offline_locations(sha256)")
             }
-            ensurePathSearchIndex(db)
             val alreadyActive = db.prepareStatement("SELECT revision, digest, withdrawn FROM offline_roots WHERE origin=? AND root=?").use {
                 it.setString(1, snapshot.origin)
                 it.setString(2, snapshot.root)
@@ -1231,6 +1230,7 @@ private fun activateSnapshot(
                 }
             }
             if (alreadyActive) {
+                ensurePathSearchIndex(db)
                 beforeCommit(db)
                 if (expired()) throw catalogPullDeferred()
                 db.createStatement().use { it.execute("COMMIT") }
@@ -1311,6 +1311,9 @@ private fun activateSnapshot(
                 it.setInt(7, if (snapshot.withdrawn) 1 else 0)
                 it.executeUpdate()
             }
+            // For a new index, populate the search index in bulk after loading
+            // the active rows. Existing indexes are maintained by their triggers.
+            ensurePathSearchIndex(db)
             beforeCommit(db)
             if (expired()) throw catalogPullDeferred()
             db.createStatement().use { it.execute("COMMIT") }
