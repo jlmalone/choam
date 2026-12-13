@@ -5,8 +5,10 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.OpenOption
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.time.Instant
 
@@ -22,16 +24,17 @@ private val logger = KotlinLogging.logger {}
  *
  * Safety model: fail-safe but not race-free. Until ecosystem writers respect
  * .choam_lock, the lsof check is best-effort "don't start if already dirty."
- * Post-transfer verification is the real correctness gate. MOVE is safe because
- * delete is contingent on passing all post-checks. The cost of the race is
- * wasted transfer time, not silent data loss.
+ * Deletion is contingent on passing the post-checks. Uncoordinated writers can
+ * still race the final path check and unlink.
  */
 class SourceGuard private constructor(
     val sourcePath: String,
     val mode: TransferMode,
     private val lockFile: File,
-    val fingerprint: SourceFingerprint
+    initialFingerprint: SourceFingerprint
 ) : AutoCloseable {
+    var fingerprint: SourceFingerprint = initialFingerprint
+        private set
 
     companion object {
         private val SQLITE_EXTENSIONS = setOf("db", "sqlite", "sqlite3")
@@ -170,16 +173,15 @@ class SourceGuard private constructor(
                 return recordDirectoryFingerprint(file, mode)
             }
 
-            val mtime = Files.getLastModifiedTime(file.toPath()).toInstant()
-            val size = file.length()
-
             return if (mode == TransferMode.MOVE) {
-                // MOVE: full SHA-256 — non-negotiable
-                val key = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
-                SourceFingerprint(mtime, size, sha256(file), key)
+                try {
+                    captureMoveFingerprint(file.toPath())
+                } catch (error: Exception) {
+                    throw SourceGuardException("Could not establish MOVE source fingerprint: ${error.message}")
+                }
             } else {
                 // COPY: mtime + size only — no doubling source I/O
-                SourceFingerprint(mtime, size, sha256 = null)
+                SourceFingerprint(Files.getLastModifiedTime(file.toPath()).toInstant(), file.length(), sha256 = null)
             }
         }
 
@@ -219,10 +221,12 @@ class SourceGuard private constructor(
             }
         }
 
-        internal fun sha256(file: File): String {
+        internal fun sha256(file: File): String = sha256(file.toPath())
+
+        private fun sha256(path: Path, vararg options: OpenOption): String {
             val digest = MessageDigest.getInstance("SHA-256")
             val buffer = ByteArray(65536)
-            file.inputStream().buffered().use { input ->
+            Files.newInputStream(path, *options).buffered().use { input ->
                 var bytesRead = input.read(buffer)
                 while (bytesRead != -1) {
                     digest.update(buffer, 0, bytesRead)
@@ -230,6 +234,22 @@ class SourceGuard private constructor(
                 }
             }
             return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        internal fun captureMoveFingerprint(path: Path): SourceFingerprint {
+            val identity = moveIdentity(path)
+            val digest = sha256(path, NOFOLLOW_LINKS)
+            if (moveIdentity(path) != identity) throw IOException("MOVE source changed during fingerprint capture")
+            return identity.copy(sha256 = digest)
+        }
+
+        private fun moveIdentity(path: Path): SourceFingerprint {
+            val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            val key = attrs.fileKey()
+            if (!attrs.isRegularFile || key == null) throw IOException("MOVE source lacks a regular-file identity")
+            val changeTime = Files.getAttribute(path, "unix:ctime", NOFOLLOW_LINKS) as? FileTime
+                ?: throw IOException("MOVE source change time is unavailable")
+            return SourceFingerprint(attrs.lastModifiedTime().toInstant(), attrs.size(), null, key, changeTime.toInstant())
         }
 
         internal fun isSqlite(path: String): Boolean {
@@ -280,10 +300,11 @@ class SourceGuard private constructor(
         }
 
         // For MOVE: also verify SHA-256
-        if (mode == TransferMode.MOVE && fingerprint.sha256 != null) {
+        val expectedHash = fingerprint.sha256
+        if (mode == TransferMode.MOVE && expectedHash != null) {
             val currentHash = sha256(file)
-            if (currentHash != fingerprint.sha256) {
-                return VerifyResult(false, "Source SHA-256 changed: ${fingerprint.sha256.take(16)}... → ${currentHash.take(16)}...")
+            if (currentHash != expectedHash) {
+                return VerifyResult(false, "Source SHA-256 changed: ${expectedHash.take(16)}... → ${currentHash.take(16)}...")
             }
         }
 
@@ -299,8 +320,10 @@ class SourceGuard private constructor(
         if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) {
             return VerifyResult(false, "Source is no longer a regular file")
         }
-        val contents = verifySourceUnchanged()
-        if (!contents.passed) return contents
+        val current = runCatching { captureMoveFingerprint(path) }.getOrNull()
+        if (current != fingerprint) {
+            return VerifyResult(false, "Source identity, change time or contents changed before cleanup")
+        }
         val quiescence = verifySqliteMoveQuiescent()
         if (!quiescence.passed) return quiescence
         if (isSqlite(sourcePath) && listOf("-wal", "-shm", "-journal").any {
@@ -309,10 +332,7 @@ class SourceGuard private constructor(
         ) {
             return VerifyResult(false, "SQLite sidecars are present or could not be ruled out")
         }
-        val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-        if (!attributes.isRegularFile || attributes.fileKey() != fingerprint.fileKey ||
-            attributes.size() != fingerprint.size || attributes.lastModifiedTime().toInstant() != fingerprint.mtime
-        ) {
+        if (runCatching { moveIdentity(path) }.getOrNull() != fingerprint.copy(sha256 = null)) {
             return VerifyResult(false, "Source identity or metadata changed before cleanup")
         }
         return try {
@@ -395,6 +415,9 @@ class SourceGuard private constructor(
         logger.info { "Checkpointing WAL for ${File(sourcePath).name} (${walFile.length()} bytes)" }
 
         try {
+            if (moveIdentity(Path.of(sourcePath)) != fingerprint.copy(sha256 = null)) {
+                throw SourceGuardException("SQLite source identity or metadata changed before WAL checkpoint")
+            }
             // Use sqlite3 CLI for checkpoint — avoids linking JDBC just for this
             val process = ProcessBuilder("sqlite3", sourcePath, "PRAGMA wal_checkpoint(TRUNCATE);")
                 .redirectErrorStream(true)
@@ -411,6 +434,12 @@ class SourceGuard private constructor(
                 throw SourceGuardException("WAL still not empty after checkpoint (${walFile.length()} bytes) — another writer may be active")
             }
 
+            checkLsof(sqliteTrio(sourcePath), "After WAL checkpoint")
+            val checkpointed = captureMoveFingerprint(Path.of(sourcePath))
+            if (checkpointed.fileKey != fingerprint.fileKey) {
+                throw SourceGuardException("SQLite source identity changed during WAL checkpoint")
+            }
+            fingerprint = checkpointed
             logger.info { "WAL checkpoint complete, WAL is empty" }
         } catch (e: SourceGuardException) {
             throw e
@@ -435,7 +464,8 @@ data class SourceFingerprint(
     val mtime: Instant,
     val size: Long,
     val sha256: String?,
-    val fileKey: Any? = null
+    val fileKey: Any? = null,
+    val changeTime: Instant? = null
 ) {
     override fun toString(): String {
         val hashStr = sha256?.let { ", sha256=${it.take(16)}..." } ?: ""

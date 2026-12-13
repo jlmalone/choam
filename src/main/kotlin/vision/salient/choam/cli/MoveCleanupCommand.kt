@@ -19,6 +19,7 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.sql.SQLException
 import java.time.Instant
 import java.util.UUID
@@ -52,9 +53,14 @@ class MoveCleanupCommand : CliktCommand(
             val attributes = Files.readAttributes(
                 Path.of(attempt.sourcePath), BasicFileAttributes::class.java, NOFOLLOW_LINKS
             )
+            val changeTime = attempt.sourceChangeTime?.let {
+                (Files.getAttribute(Path.of(attempt.sourcePath), "unix:ctime", NOFOLLOW_LINKS) as? FileTime)
+                    ?.toInstant()?.toString()
+            }
             if (attributes.isRegularFile && attributes.fileKey()?.toString() == attempt.sourceFileKey &&
                 attributes.size() == attempt.sourceSize &&
-                attributes.lastModifiedTime().toInstant().toString() == attempt.sourceMtime
+                attributes.lastModifiedTime().toInstant().toString() == attempt.sourceMtime &&
+                changeTime == attempt.sourceChangeTime
             ) "Present, recorded identity and metadata match" else "Present, identity or metadata differs"
         } catch (_: NoSuchFileException) {
             "Absent"

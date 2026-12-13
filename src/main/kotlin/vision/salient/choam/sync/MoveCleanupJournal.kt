@@ -28,7 +28,8 @@ internal class MoveCleanupJournal(
         val outcome: String?,
         val finishedAt: String?,
         val registrySourceMachine: String?,
-        val sourceParentKey: String?
+        val sourceParentKey: String?,
+        val sourceChangeTime: String?
     )
 
     private fun readConnection(): Connection =
@@ -54,11 +55,12 @@ internal class MoveCleanupJournal(
             }
             val sourceMachine = if (hasColumn(connection, "registry_source_machine")) "registry_source_machine" else "NULL"
             val parentKey = if (hasColumn(connection, "source_parent_key")) "source_parent_key" else "NULL"
+            val changeTime = if (hasColumn(connection, "source_change_time")) "source_change_time" else "NULL"
             connection.prepareStatement(
                 """
                 SELECT attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
                        source_sha256, destination_machine, destination_path, authorized_at, outcome, finished_at,
-                       $sourceMachine, $parentKey
+                       $sourceMachine, $parentKey, $changeTime
                 FROM move_cleanup_attempts WHERE attempt_id = ?
                 """.trimIndent()
             ).use { statement ->
@@ -69,7 +71,7 @@ internal class MoveCleanupJournal(
                         rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4),
                         rows.getLong(5), rows.getString(6), rows.getString(7), rows.getString(8),
                         rows.getString(9), rows.getString(10), rows.getString(11), rows.getString(12),
-                        rows.getString(13), rows.getString(14)
+                        rows.getString(13), rows.getString(14), rows.getString(15)
                     )
                 }
             }
@@ -99,12 +101,13 @@ internal class MoveCleanupJournal(
                         outcome TEXT,
                         finished_at TEXT,
                         registry_source_machine TEXT,
-                        source_parent_key TEXT
+                        source_parent_key TEXT,
+                        source_change_time TEXT
                     )
                     """.trimIndent()
                 )
             }
-            for (column in listOf("registry_source_machine", "source_parent_key")) {
+            for (column in listOf("registry_source_machine", "source_parent_key", "source_change_time")) {
                 if (hasColumn(connection, column)) continue
                 try {
                     connection.createStatement().use {
@@ -194,8 +197,8 @@ internal class MoveCleanupJournal(
                     INSERT INTO move_cleanup_attempts
                         (attempt_id, queue_entry_id, source_path, source_file_key, source_size, source_mtime,
                          source_sha256, destination_machine, destination_path, authorized_at, registry_source_machine,
-                         source_parent_key)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         source_parent_key, source_change_time)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """.trimIndent()
                 ).use { statement ->
                     statement.setString(1, attempt)
@@ -213,6 +216,7 @@ internal class MoveCleanupJournal(
                     statement.setString(10, Instant.now().toString())
                     statement.setString(11, registrySourceMachine)
                     statement.setString(12, sourceParentKey)
+                    statement.setString(13, fingerprint.changeTime?.toString())
                     check(statement.executeUpdate() == 1)
                 }
             }

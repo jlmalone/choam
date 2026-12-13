@@ -327,7 +327,16 @@ class SendCommand : CliktCommand(
             // Skip on dry-run — checkpointing mutates the source, violating dry-run expectations
             if (move && !dryRun && SourceGuard.isSqlite(src)) {
                 try {
+                    val before = guard.fingerprint
                     guard.checkpointAndVerifyWal()
+                    if (guard.fingerprint != before) {
+                        val updated = SendPreflight.checkRemoteFiles(
+                            listOf(src), destPath, remoteMachine, route, requireTrustedHost = true
+                        )
+                        if (updated !is PreflightOutcome.Resolved || updated.result.hasConflicts) {
+                            throw SourceGuardException("Destination must be checked again after the SQLite checkpoint")
+                        }
+                    }
                 } catch (e: SourceGuardException) {
                     echo("  \u001b[31m✗\u001b[0m SQLite not quiescent: ${e.message}")
                     guard.close()

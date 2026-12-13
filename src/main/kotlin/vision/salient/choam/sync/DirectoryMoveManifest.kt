@@ -43,20 +43,16 @@ internal class DirectoryMoveManifest private constructor(
                     if (excluded.matches(relative, directory = false)) return FileVisitResult.CONTINUE
                     val name = relative.toString()
                     if (Path.of(name) != relative) throw IOException("MOVE path cannot be represented in the manifest")
-                    val identity = attrs.fileKey()
-                    if (!attrs.isRegularFile || identity == null || Files.getFileStore(file) != filesystem) {
+                    if (!attrs.isRegularFile || attrs.fileKey() == null || Files.getFileStore(file) != filesystem) {
                         throw IOException("MOVE source contains a non-regular or unidentified file")
                     }
-                    val digest = PostTransferVerifier.computeSha256(file.toFile())
-                    val after = Files.readAttributes(file, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-                    if (!after.isRegularFile || identity != after.fileKey() || attrs.size() != after.size() ||
-                        attrs.lastModifiedTime() != after.lastModifiedTime()
+                    val fingerprint = SourceGuard.captureMoveFingerprint(file)
+                    if (attrs.fileKey() != fingerprint.fileKey || attrs.size() != fingerprint.size ||
+                        attrs.lastModifiedTime().toInstant() != fingerprint.mtime
                     ) {
                         throw IOException("MOVE source changed during manifest capture")
                     }
-                    captured[name] = SourceFingerprint(
-                        attrs.lastModifiedTime().toInstant(), attrs.size(), digest, identity
-                    )
+                    captured[name] = fingerprint
                     return FileVisitResult.CONTINUE
                 }
             })
