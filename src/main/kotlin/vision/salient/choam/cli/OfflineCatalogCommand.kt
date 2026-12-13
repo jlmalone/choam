@@ -80,6 +80,20 @@ private data class CatalogDelta(
 @Serializable
 private data class SharedEnrollment(val format: Int, val originId: String, val rootId: String)
 
+@Serializable
+private data class LocalCatalogPublication(val observationIdentity: String, val sharedDigest: String)
+
+private fun catalogObservationIdentity(path: Path): String? = try {
+    val attributes = Files.readAttributes(path, "unix:dev,ino,ctime,lastModifiedTime,size,isRegularFile", NOFOLLOW_LINKS)
+    if (attributes["isRegularFile"] != true) null else {
+        listOf("dev", "ino", "ctime", "lastModifiedTime", "size").joinToString(":") { attributes.getValue(it).toString() }
+    }
+} catch (_: java.io.IOException) {
+    null
+} catch (_: UnsupportedOperationException) {
+    null
+}
+
 class OfflineCatalogCommand : CliktCommand(name = "offline-catalog") {
     init { subcommands(PublishCatalog(), PullCatalog(), OfflineMaintenanceCommand(), OfflineReconcileCommand()) }
     override fun run() = Unit
@@ -97,17 +111,27 @@ private class PublishCatalog : CliktCommand(name = "publish") {
         checkUuid(scope.originId)
         checkUuid(scope.rootId)
         val observationPath = enrollmentPath.parent.resolve(scope.rootId).resolve("observation.json")
+        val observationIdentity = catalogObservationIdentity(observationPath)
         openCatalogObservation(observationPath).use { local ->
             val summary = ObservationSummary(local.originId, local.rootId, local.revision, local.observedAt, local.count)
-            publish(local, scope, if (withdraw) null else readPublishedObservationFreshness(observationPath, summary))
+            publish(local, scope, observationPath, observationIdentity,
+                if (withdraw) null else readPublishedObservationFreshness(observationPath, summary))
         }
     }
 
-    private fun publish(local: CatalogObservation, scope: SharedEnrollment, validatedAt: Instant?) {
+    private fun publish(
+        local: CatalogObservation, scope: SharedEnrollment, observationPath: Path,
+        observationIdentity: String?, validatedAt: Instant?,
+    ) {
         require(local.originId == scope.originId && local.rootId == scope.rootId)
         val directory = Path.of(System.getProperty("user.home"), ".sietch", "shared")
         Files.createDirectories(directory)
         val path = directory.resolve("${local.rootId}.json")
+        val localReceipt = observationPath.resolveSibling("choam-publication-receipt.json")
+        fun rememberPublication(digest: String) {
+            if (withdraw || observationIdentity == null || catalogObservationIdentity(observationPath) != observationIdentity) return
+            writePublication(localReceipt, Json.encodeToString(LocalCatalogPublication.serializer(), LocalCatalogPublication(observationIdentity, digest)))
+        }
         fun publishFreshness(digest: String) {
             if (validatedAt == null) return
             val receipt = CatalogScanReceipt(local.originId, local.rootId, local.revision, digest, local.observedAt, validatedAt.toString())
@@ -145,14 +169,31 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 val count = if (withdraw) 0 else local.count
                 val locations = if (withdraw) emptySequence() else local.locations()
                 if (previous != null && previous.revision >= revision) {
-                    val publishedLocations = previousPages?.let { pagedLocations(it, directory) }
-                        ?: previous.locations.asSequence()
                     val publishedCount = previousPages?.count ?: previous.locations.size
-                    val matches = previous.copy(locations = emptyList()) == header && publishedCount == count &&
-                        publishedLocations.zip(locations).all { (published, observed) -> published == observed }
-                    require(matches) { "Publication would overwrite a current revision" }
+                    require(previous.copy(locations = emptyList()) == header && publishedCount == count) {
+                        "Publication would overwrite a current revision"
+                    }
                     val existingDigest = requireNotNull(publishedEnvelope).digest
-                    activateSnapshot(Path.of(index), header, existingDigest, locations, count)
+                    val saved = if (observationIdentity == null || !Files.isRegularFile(localReceipt, NOFOLLOW_LINKS)) null else {
+                        runCatching {
+                            Files.newInputStream(localReceipt, NOFOLLOW_LINKS).use { input ->
+                                val bytes = input.readNBytes(4097)
+                                if (bytes.size > 4096) null else Json.decodeFromString<LocalCatalogPublication>(bytes.decodeToString())
+                            }
+                        }.getOrNull()
+                    }
+                    val alreadyActivated = saved != null && saved.observationIdentity == observationIdentity &&
+                        saved.sharedDigest == existingDigest && catalogObservationIdentity(observationPath) == observationIdentity &&
+                        readCursor(Path.of(index), header.origin, header.root) == CatalogCursor(revision, existingDigest, false)
+                    if (!alreadyActivated) {
+                        val publishedLocations = previousPages?.let { pagedLocations(it, directory) }
+                            ?: previous.locations.asSequence()
+                        require(publishedLocations.zip(locations).all { (published, observed) -> published == observed }) {
+                            "Publication would overwrite a current revision"
+                        }
+                        activateSnapshot(Path.of(index), header, existingDigest, locations, count)
+                        rememberPublication(existingDigest)
+                    }
                     publishFreshness(existingDigest)
                     val head = directory.resolve("${header.root}.head")
                     val expected = "$revision $existingDigest"
@@ -175,6 +216,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                     pruneDeltas(directory, header.root, revision)
                     prunePublishedPages(directory, header.root, publishedEnvelope, decodeEnvelope(paged))
                     activateSnapshot(Path.of(index), header, pagedDigest, locations, count)
+                    rememberPublication(pagedDigest)
                     publishFreshness(pagedDigest)
                     echo("Published paged catalog revision $revision")
                     return
@@ -198,6 +240,7 @@ private class PublishCatalog : CliktCommand(name = "publish") {
                 } else {
                     activateSnapshot(localIndex, snapshot, digest(payload))
                 }
+                rememberPublication(digest(payload))
                 publishFreshness(digest(payload))
                 echo("Published revision $revision")
             }
