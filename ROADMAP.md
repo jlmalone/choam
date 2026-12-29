@@ -1,5 +1,12 @@
 # CHOAM Roadmap: From Sync Tool to Personal Data Infrastructure
 
+## Darkmesh Suite release priorities
+
+Component versions advance independently. Suite promotion requires a pinned bundle, upgrade and recovery evidence, and installed receipts (DAR-30–DAR-33).
+
+- **Preview.** Pin the qualified Sietch revision in release artifacts. Verify interrupted transfers resume and retain the source until positive per-file delivery proof exists. Exercise upgrade and rollback with queued work and verify journal replay preserves pending entries (DAR-7, DAR-14, DAR-31, DAR-32).
+- **After preview.** Reconcile transfer evidence with the storage catalog without treating a catalog observation as delivery proof (DAR-25).
+
 > "He who controls the data controls the universe."
 
 **CHOAM** (Cross-Host Orchestrated Asset Management) manages terabytes of media, databases, and archives across multiple machines connected via Tailscale and SSH. This roadmap traces the path from a working sync tool to a federated personal cloud — without overengineering the present.
