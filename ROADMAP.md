@@ -1,5 +1,74 @@
 # CHOAM Roadmap: From Sync Tool to Personal Data Infrastructure
 
+## Personal cloud and storage gateway
+
+**First end-to-end milestone.** Request an archived film, begin a lower bitrate rendition,
+interrupt the source controller, keep playing available ranges, resume from a verified replica,
+finish promotion, choose original quality at the same playhead and release the disk. Repeat the
+request with the archive offline. The original must remain unchanged throughout.
+
+### Placement and value apply to each file
+
+| Dimension | Default decision | Change trigger |
+|---|---|---|
+| HOT | Keep verified bytes local on fast storage. Explicit HOT stays pinned. | First request also grants a temporary hot lease. |
+| WARM | Prefer a ready network replica with sufficient throughput. | Promote on use. Consider longer leases for recurring demand. |
+| COLD | Keep metadata searchable while the archive sleeps. | Recall only after demand, identity and health checks. |
+| INHERIT | Use the drive class, default WARM. | An explicit file preference outranks the drive. |
+| UNRATED | Protect conservatively as important. | Request owner review before reclamation. |
+| REPLACEABLE | Keep at least one independent verified survivor. | Reacquisition cost may justify more. |
+| IMPORTANT | Target two independent verified copies. | Repair a deficit before discretionary placement. |
+| PRECIOUS | Target three copies on two media types, one off-site and one offline or immutable. | Never expire automatically. Require periodic restore proof. |
+
+A file can be COLD and PRECIOUS. Serving it from HOT does not change the owner's long-term
+preference. Offline, asleep, missing, stale, degraded and playable are observations with timestamps.
+Record current locations separately from desired policy and temporary cache leases.
+Count physical disks, controller, power, host and site failure domains. Several paths on one disk
+count once. Never count partials or historical sightings as verified survivors.
+
+### Delivery sequence
+
+1. **Available in source.** The [storage-gateway module](storage-gateway/README.md) ships a
+   local CLI for trusted block maps, demand-first range reads, shared promotion, cached replay,
+   explicit resume, whole-digest checking and retention metadata. Sietch stores file preferences
+   by SHA-256 and exports them in standard and CID catalogs. Keep queue status compatible.
+2. **Inventory and requests.** Import snapshots incrementally, including disconnected volumes.
+   Track snapshot, path, size, hash strength, stable volume ID, last observation and verification.
+   Weak name/size matches enter review only. Group editions under a title while preserving
+   distinct encodes. Expose locate, request, cancel, open, replicas, pin and status by content ID.
+   Persist requesters, deduplicate work and notify each requester once after playability is proven.
+   A dimmed unavailable title offers Request and shows progress or the required physical action.
+3. **Reliable promotion.** Integrate the existing transfer queue and verification receipts.
+   Choose healthy local HOT, then WARM, then recallable COLD. Prefer authenticated direct LAN
+   for bulk transfer with pinned host identity, then approved overlay fallback. Reserve space,
+   validate mount UUID and generation, bind leases to destinations and checkpoint verified blocks.
+   Serve seeks before read-ahead. Coalesce viewers. Keep progress through cancellation or reboot.
+   Resume only against the same manifest. Backfill missing ranges from another matching replica.
+4. **Controller resilience.** Use passive Linux counters, kernel events and transfer deltas
+   through the infrastructure agent. Distinguish slow destination flushes from source stalls.
+   On correlated link resets, device disable, read errors or unsafe temperature, pause affected
+   recalls and preserve progress. Stale mount entries cannot establish health. Isolate blocking
+   reads in bounded workers. Use one active spindle per suspect enclosure, bounded retries,
+   cooldown and a fresh identity check before one controlled retry. Alert on transitions.
+   Never loop bus resets or repairs. Release the drive only after all readers and writers finish.
+   Measure standby and wake without periodic media scans. Keep network protection independent.
+5. **Playback adapter.** Run transcoding on a capable host. Start with a mid-resolution rendition
+   from the same progressive cache. Consider retained low-resolution proxies for instant starts.
+   Maintain a stable session, range support and playback buffer. On verified completion offer
+   higher quality at a segment boundary. Preserve audio, subtitles and playhead across fallback.
+   If the buffer empties, show waiting and resume at the saved offset. Test real client support.
+6. **Placement and deduplication.** Renew 30 days from last use. Retain abandoned partials for
+   bounded review. Above 85% utilization propose expired unpinned candidates, ordered by demand,
+   recovery cost and protection surplus. Exclude active, uncertain, sole and precious copies.
+   Use strong hashes and restore checks. Show bytes, independent survivors, reason and rollback.
+   Require explicit approval and reversible quarantine before any deletion. No cascade.
+7. **Operations and acceptance.** Surface byte progress, latency, controller incidents, heat age,
+   replica deficits and pending recalls in the monitor and catalog graph. Prove interruption,
+   simultaneous viewers, random seeks, source removal, low space, changed identity, corrupt bytes,
+   power loss and duplicate notifications with disposable data before using fragile archives.
+   Require zero media reads at idle and no second cold read for an already verified block.
+
+
 ## Darkmesh Suite release priorities
 
 Component versions advance independently. Suite promotion requires a pinned bundle, upgrade and recovery evidence, and installed receipts (DAR-30–DAR-33).

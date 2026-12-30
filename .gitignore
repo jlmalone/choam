@@ -25,3 +25,5 @@ ROADMAP.local.md
 *.env
 config.json
 *.db
+
+/storage-gateway/build/

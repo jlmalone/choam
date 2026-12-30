@@ -12,6 +12,7 @@ repositories {
 }
 
 dependencies {
+    implementation(project(":storage-gateway"))
     // Sietch core (file indexing + hashing via composite build)
     implementation("vision.salient.sietch:sietch-core")
 

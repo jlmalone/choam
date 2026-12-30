@@ -26,3 +26,5 @@ if (providers.gradleProperty("releaseArtifact").orNull == "true") {
 }
 
 includeBuild("../sietch")
+
+include(":storage-gateway")
