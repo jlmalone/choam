@@ -282,3 +282,13 @@ sync every minute and at exit. A crash can leave incomplete data under a
 final name. Existing files are skipped even when damaged. Run separately
 with `--verify` when a full reread is safe and review differences before
 any cleanup. This comparison excludes metadata, links and destination extras.
+
+Each copy pass also samples the Linux kernel journal over the pinned SSH connection.
+It baselines the journal before rsync, polls every 30 seconds during the copy, and
+samples once at exit. `events.log` records new read errors for the mounted block
+device and its immediate parent disk, with kernel timestamps and the latest rsync
+progress at observation time. The final `status` line preserves the warning count
+alongside the copy result. The SSH account uses its existing journal permissions.
+If journal access, device identification, or cursor continuity is missing, the
+pass reports telemetry unavailable or incomplete. A sampled pass with no observed
+errors only describes the journal and the recognized read-error messages.

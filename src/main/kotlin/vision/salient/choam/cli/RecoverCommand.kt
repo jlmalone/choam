@@ -39,7 +39,8 @@ class RecoverCommand : CliktCommand(name = "recover", help = "Pull missing regul
         val source = path("source")
         val ssh = "/usr/bin/ssh -a -oBatchMode=yes -oConnectTimeout=8 -oServerAliveInterval=20 -oServerAliveCountMax=3 " +
             "-oStrictHostKeyChecking=yes -oProxyCommand=none -b ${token("bind")} -oHostName=${token("address")}"
-        val guard = "test ${path("device")} -ef \"\$(nice -n 19 findmnt -rn -o SOURCE -M $source)\" && " +
+        val device = path("device")
+        val guard = "test $device -ef \"\$(nice -n 19 findmnt -rn -o SOURCE -M $source)\" && " +
             "test \"\$(nice -n 19 findmnt -rn -o UUID -M $source)\" = ${token("uuid")} && " +
             "nice -n 19 findmnt -rn -o VFS-OPTIONS -M $source | nice -n 19 grep -Eq '^ro(,|$)'"
         val rsync = "/opt/homebrew/bin/rsync"
@@ -59,14 +60,17 @@ class RecoverCommand : CliktCommand(name = "recover", help = "Pull missing regul
         }
         FileChannel.open(root.resolve("lock").toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
             checkNotNull(channel.tryLock()) { "Job already running" }.use {
-                fun status(message: String, event: Boolean = true) {
+                fun event(message: String) = root.resolve("events.log").appendText("${Instant.now()} $message\n")
+                fun status(message: String, record: Boolean = true) {
                     val line = "${Instant.now()} $message\n"
                     val tmp = Files.createTempFile(root.toPath(), "status", ".tmp")
                     Files.writeString(tmp, line)
                     Files.move(tmp, root.resolve("status").toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                    if (event) root.resolve("events.log").appendText(line)
+                    if (record) root.resolve("events.log").appendText(line)
                 }
                 val phase = if (verify) "verify" else "copy"
+                val kernelLog = if (verify) null else RecoveryKernelLog(ssh.split(" ") + listOf("-n", host), source, device, ::event)
+                fun kernelSummary() = kernelLog?.let { " [${it.summary()}]" }.orEmpty()
                 try {
                     validate()
                     val args = listOf(rsync, "-r", "--timeout=300", "--bwlimit=$limit", "--outbuf=L", "--stats",
@@ -75,6 +79,7 @@ class RecoverCommand : CliktCommand(name = "recover", help = "Pull missing regul
                         else listOf("--ignore-existing", "--times", "--omit-dir-times", "--partial-dir=$partial", "--info=progress2,name0")) +
                         listOf("$host:$source/", "./")
                     status("CHOAM starting $phase limit=$limit KiB/s")
+                    kernelLog?.baseline()
                     val errors = root.resolve("choam-errors.log")
                     val before = errors.length()
                     val p = ProcessBuilder(args).directory(target).redirectError(ProcessBuilder.Redirect.appendTo(errors)).start()
@@ -88,10 +93,12 @@ class RecoverCommand : CliktCommand(name = "recover", help = "Pull missing regul
                             if (!verify && ++ticks % 60 == 0) ProcessBuilder("/bin/sync").start().waitFor()
                         }
                     }
+                    val observer = kernelLog?.start()
                     try {
                         var last = 0L
                         p.inputStream.bufferedReader().useLines { lines -> lines.forEach { line ->
                             if (!verify && '%' in line) {
+                                kernelLog?.progress?.set(line.trim().take(256))
                                 if (System.currentTimeMillis() - last >= 15000) {
                                     status("copy ${line.trim()}", false)
                                     last = System.currentTimeMillis()
@@ -106,15 +113,17 @@ class RecoverCommand : CliktCommand(name = "recover", help = "Pull missing regul
                         p.waitFor()
                         watchdog.join()
                         Runtime.getRuntime().removeShutdownHook(hook)
+                        if (observer != null) kernelLog.finish(observer)
                         if (!verify) check(ProcessBuilder("/bin/sync").start().waitFor() == 0)
                     }
                     check(p.exitValue() == 0 && errors.length() == before && differences == 0L) {
                         "$phase exit=${p.exitValue()} differences=$differences"
                     }
                     validate()
-                    status(if (verify) "Checksum comparison clean for regular files" else "Missing-file pass finished. Verification pending.")
+                    status(if (verify) "Checksum comparison clean for regular files"
+                    else "Missing-file pass finished. Verification pending.${kernelSummary()}")
                 } catch (e: Exception) {
-                    status("STOPPED CHOAM $phase ${e.message}")
+                    status("STOPPED CHOAM $phase ${e.message}${kernelSummary()}")
                     throw e
                 }
             }
