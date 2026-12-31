@@ -55,7 +55,7 @@ class SendCommand : CliktCommand(
     private val move by option("--move", "-m", help = "Delete source after verified transfer (move semantics)").flag()
     private val queue by option("--queue", "-q", help = "Add to transfer queue instead of executing immediately").flag()
     private val dryRun by option("--dry-run", "-n", help = "Show what would be transferred without copying").flag()
-    private val bwlimit by option("--bwlimit", help = "Bandwidth limit in KB/s (default: ${DEFAULT_BWLIMIT_KBPS})").int()
+    private val bwlimit by option("--bwlimit", help = "Bandwidth limit in KiB/s (default: ${DEFAULT_BWLIMIT_KBPS})").int()
     private val noCatalog by option("--no-catalog", help = "Skip Sietch CID registration (raw transfer only)").flag()
     private val force by option("--force", "-f", help = "Allow overwriting conflicting files at destination").flag()
     private val backup by option("--backup", "-b", help = "Rename conflicting remote files to .backup_TIMESTAMP before overwriting").flag()

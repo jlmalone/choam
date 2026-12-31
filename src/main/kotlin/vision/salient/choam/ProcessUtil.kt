@@ -102,9 +102,5 @@ fun lowPriority(cmd: List<String>): List<String> =
  */
 fun niceRemote(cmd: String): String = "nice -n 19 $cmd"
 
-/**
- * Default bandwidth limit for rsync transfers in KB/s.
- * 10 MB/s — gentle on attached drives while still completing in reasonable time.
- * An 882MB registry transfers in ~88 seconds at this rate.
- */
-const val DEFAULT_BWLIMIT_KBPS = 10_240
+/** Default rsync ceiling in KiB/s, with headroom for gigabit links. */
+const val DEFAULT_BWLIMIT_KBPS = 131_072

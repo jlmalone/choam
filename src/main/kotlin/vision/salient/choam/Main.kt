@@ -62,7 +62,7 @@ fun main(args: Array<String>) =
             PushCommand(),
             PullCommand(),
             SendCommand(),
-            QueueCommand(),
+            QueueCommand(), vision.salient.choam.cli.RecoverCommand(),
             vision.salient.choam.cli.GatewayCommand(),
             StatusCommand(),
             HistoryCommand(),

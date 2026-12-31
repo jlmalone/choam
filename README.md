@@ -251,3 +251,34 @@ See `ROADMAP.md` for full phase history and `CLAUDE.md` for CLI reference.
 ## License
 
 MIT License. See [LICENSE](LICENSE) for details.
+
+### Recovery pulls
+
+The default rsync ceiling is 131072 KiB/s (128 MiB/s). Use a lower explicit
+`--bwlimit` on constrained links. For a trusted read-only Linux volume and
+a dedicated macOS destination with Homebrew rsync, use
+`choam recover --job /private/example/job.properties --check`. Create the
+private job directory and both sibling destination directories first.
+Example properties (replace the IDs and addresses):
+
+```properties
+host=server-a
+bind=192.0.2.1
+address=192.0.2.2
+source=/mnt/source
+device=/dev/disk/by-id/example-part1
+uuid=1234-ABCD
+mount=/Volumes/Archive
+volume=00000000-0000-0000-0000-000000000001
+target=Recovered
+partial=.partial
+```
+
+Pin the host key in SSH first. Remove `--check` to copy missing regular
+files. Rerun the same job after resolving an interruption. Only one job
+directory should own a destination. The job writes status, events and logs
+beside its properties, outside the normal queue. It requests system-wide
+sync every minute and at exit. A crash can leave incomplete data under a
+final name. Existing files are skipped even when damaged. Run separately
+with `--verify` when a full reread is safe and review differences before
+any cleanup. This comparison excludes metadata, links and destination extras.
